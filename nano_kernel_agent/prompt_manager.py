@@ -18,7 +18,6 @@ _THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 _CODE_FENCE_RE = re.compile(
     r"```(?:python|py)?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE
 )
-_JSON_FENCE_RE = re.compile(r"```(?:json)?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
 _HYPOTHESIS_RE = re.compile(
     r"^\s*(?:\*\*)?HYPOTHESIS(?:\*\*)?\s*:\s*(.+)$", re.MULTILINE | re.IGNORECASE
 )
@@ -90,9 +89,6 @@ def strip_thinking(text: str) -> str:
 def extract_python_code(text: str) -> str:
     """Extract the target Triton Python implementation from an LLM response."""
     cleaned = strip_thinking(text)
-    if not cleaned:
-        raise CodeExtractionError("Empty LLM response; expected Python code")
-
     blocks = [b for m in _CODE_FENCE_RE.finditer(cleaned) if (b := m.group(1).strip())]
     if blocks:
         for pred in (
@@ -112,24 +108,16 @@ def extract_hypothesis(text: str, max_chars: int = 240) -> str:
     """Extract a concise one-line optimization hypothesis from an LLM response."""
     cleaned = strip_thinking(text)
     if match := _HYPOTHESIS_RE.search(cleaned):
-        return " ".join(match.group(1).split())[:max_chars]
+        raw = match.group(1)
+    else:
+        prefix = cleaned.split("```", 1)[0]
+        raw = next((ln for ln in prefix.splitlines() if ln.strip()), "")
+    return " ".join(raw.split())[:max_chars]
 
-    prefix = cleaned.split("```", 1)[0].strip()
-    first = next((ln.strip() for ln in prefix.splitlines() if ln.strip()), "")
-    return " ".join(first.split())[:max_chars]
 
-
-def extract_json_object(text: str) -> dict[str, object]:
-    """Extract and parse a JSON object from fenced or raw LLM output."""
+def extract_json_object(text: str) -> dict[str, object] | None:
+    """Extract and parse the first valid JSON object from fenced or raw LLM output."""
     cleaned = strip_thinking(text)
-    for match in _JSON_FENCE_RE.finditer(cleaned):
-        try:
-            obj = json.loads(match.group(1))
-        except json.JSONDecodeError:
-            continue
-        if isinstance(obj, dict):
-            return obj
-
     decoder = json.JSONDecoder()
     pos = cleaned.find("{")
     while pos != -1:
@@ -140,7 +128,7 @@ def extract_json_object(text: str) -> dict[str, object]:
         except json.JSONDecodeError:
             pass
         pos = cleaned.find("{", pos + 1)
-    raise ValueError("No valid JSON object found in LLM response")
+    return None
 
 
 def _as_str_tuple(value: object) -> tuple[str, ...]:
@@ -151,37 +139,32 @@ def _as_str_tuple(value: object) -> tuple[str, ...]:
     return ()
 
 
-def _parse_json_or_summary(text: str) -> tuple[dict[str, object] | None, str]:
-    try:
-        return extract_json_object(text), ""
-    except ValueError:
-        return None, " ".join(strip_thinking(text).split())[:240] or "Unparseable reply"
+def _fallback_summary(text: str) -> str:
+    return " ".join(strip_thinking(text).split())[:240] or "Unparseable reply"
 
 
 def parse_diagnosis(text: str) -> BottleneckDiagnosis:
     """Parse a BottleneckDiagnosis JSON reply, falling back safely on errors."""
-    data, fallback = _parse_json_or_summary(text)
-    if data is None:
-        return BottleneckDiagnosis("underutilized", fallback, "", ())
+    if (data := extract_json_object(text)) is None:
+        return BottleneckDiagnosis("underutilized", _fallback_summary(text), "", ())
 
-    raw_cat = str(data.get("category", "")).strip().lower()
+    raw_cat = str(data.get("category") or "").strip().lower()
     return BottleneckDiagnosis(
         category=raw_cat if raw_cat in BOTTLENECK_CATEGORIES else "underutilized",
-        summary=str(data.get("summary", "")).strip(),
-        root_cause=str(data.get("root_cause", "")).strip(),
+        summary=str(data.get("summary") or "").strip(),
+        root_cause=str(data.get("root_cause") or "").strip(),
         recommended_fixes=_as_str_tuple(data.get("recommended_fixes")),
     )
 
 
 def parse_reflexion(text: str) -> Reflexion:
     """Parse a Reflexion JSON reply, falling back safely on malformed output."""
-    data, fallback = _parse_json_or_summary(text)
-    if data is None:
-        return Reflexion(False, fallback, (), (), ())
+    if (data := extract_json_object(text)) is None:
+        return Reflexion(False, _fallback_summary(text), (), (), ())
 
     return Reflexion(
-        was_effective=bool(data.get("was_effective", False)),
-        diagnosis_summary=str(data.get("diagnosis_summary", "")).strip(),
+        was_effective=data.get("was_effective") is True,
+        diagnosis_summary=str(data.get("diagnosis_summary") or "").strip(),
         lessons=_as_str_tuple(data.get("lessons")),
         avoid_patterns=_as_str_tuple(data.get("avoid_patterns")),
         try_patterns=_as_str_tuple(data.get("try_patterns")),
@@ -190,14 +173,12 @@ def parse_reflexion(text: str) -> Reflexion:
 
 def format_reflexions(reflexions: Sequence[Reflexion], max_items: int = 8) -> str:
     """Deduplicate and render accumulated reflexions into a compact prompt section."""
-    groups = (
+    sections = []
+    for title, items in (
         ("Avoid Patterns", [x for r in reflexions for x in r.avoid_patterns]),
         ("Try Next", [x for r in reflexions for x in r.try_patterns]),
         ("Key Lessons", [x for r in reflexions for x in r.lessons]),
-    )
-    sections = []
-    for title, items in groups:
-        unique = list({x.lower(): x for x in items}.values())[-max_items:]
-        if unique:
+    ):
+        if unique := list({x.lower(): x for x in items}.values())[-max_items:]:
             sections.append(f"{title}:\n" + "\n".join(f"- {x}" for x in unique))
     return "\n\n".join(sections)

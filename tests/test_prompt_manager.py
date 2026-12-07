@@ -160,6 +160,18 @@ def test_parse_diagnosis_and_reflexion_with_fallbacks() -> None:
     assert ref.avoid_patterns == ("num_stages=5",)
     assert ref.try_patterns == ("num_stages=3",)
 
+    assert extract_json_object("no json here") is None
+
+    null_diag = parse_diagnosis(
+        '{"category": "memory", "summary": null, "root_cause": null}'
+    )
+    assert null_diag.summary == "" and null_diag.root_cause == ""
+
+    str_bool_ref = parse_reflexion(
+        '{"was_effective": "false", "diagnosis_summary": null}'
+    )
+    assert not str_bool_ref.was_effective and str_bool_ref.diagnosis_summary == ""
+
     fallback = parse_reflexion("totally broken response")
     assert not fallback.was_effective
     assert "totally broken response" in fallback.diagnosis_summary
