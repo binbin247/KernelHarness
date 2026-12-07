@@ -88,24 +88,25 @@ nano_kernel_agent/
 │   ├── task.py                 # 自包含任务加载与任务元信息封装
 │   ├── sandbox.py              # AST 防作弊 + spawn 子进程精度校验 + 动态刷 L2 测速
 │   ├── profiler.py             # NVTX 精准圈选 NCU 采集 + 12 指标解析 + Roofline 三分类
-│   ├── llm.py                  # OpenAI-compatible 客户端 + 4 套核心 Prompt 与解析器
+│   ├── prompts/                # 独立 Prompt 模板目录（system/synthesis/repair/diagnose/optimize/reflexion.j2）
+│   ├── llm.py                  # OpenAI-compatible 客户端 + 模板渲染、输出解析与重试统计
 │   ├── agent.py                # Phase 1 并发合成修复 + Phase 2 硬件引导优化/回滚/Reflexion
 │   └── cli.py                  # 命令行入口 + 基线对比表 + runs/ 落盘
-├── tasks/                      # 自包含算子任务（首批示例）
-│   ├── rmsnorm.py
-│   └── fused_add_rmsnorm.py
+├── tasks/                      # 标准 KernelBench 格式自包含任务
+│   ├── add_rmsnorm.py          # Memory-bound: Residual Add + RMSNorm (BF16)
+│   ├── matmul_gemm.py          # Compute-bound: Square GEMM (KernelBench L1 #1, BF16)
+│   └── gemm_epilogue.py        # Compute+Epilogue: Linear + 4 级激活融合 (KernelBench L2 #95, BF16)
 └── tests/                      # 离线单元测试（AST 防作弊、NCU CSV 解析、Mock Agent 闭环）
 ```
 
-### 1. 自包含任务文件协议（`tasks/*.py`）
-每个任务文件只需暴露以下对象（可单独执行用于冒烟）：
-- `TASK_META: dict[str, Any]`：`name`、`atol`、`rtol`、`description`；
-- `ref_fn(*args) -> torch.Tensor`：PyTorch 参考实现（其源码直接提取喂给 LLM）；
-- `get_inputs(seed: int = 0) -> tuple[torch.Tensor, ...]`：主测速 Shape 输入；
-- `get_edge_inputs(seed: int = 0) -> list[tuple[torch.Tensor, ...]]`：非 2 次幂等边界 Shape 输入。
+### 1. 自包含任务文件协议（`tasks/*.py`，与 KernelBench 完全一致）
+每个任务文件严格遵循 `ScalingIntelligence/KernelBench` 协议（可直接零改动运行任意公开 KernelBench 题目）：
+- `class Model(nn.Module)`：定义参考算子的 `__init__` 与 `forward`；
+- `get_inputs() -> list[torch.Tensor]`：构造一组参考输入张量（评测器通过 `torch.manual_seed(seed)` 实现多 Seed 校验，并自动迁移到目标 CUDA 设备）；
+- `get_init_inputs() -> list[object]`：返回 `Model(*get_init_inputs())` 的初始化参数列表。
 
-LLM 生成的候选 Triton 文件必须导出唯一入口函数：
-- `kernel_fn(*args) -> torch.Tensor`：签名、返回类型和语义与 `ref_fn` 一致，核心计算由 `@triton.jit` 实现。
+LLM 生成的候选 Triton 文件对应遵循 KernelBench 的 `ModelNew` 契约（或由评测器同步 `state_dict()` 权重）：
+- `class ModelNew(nn.Module)`：与 `Model` 保持相同的 `__init__` 参数、权重命名与 `forward` 语义，核心计算全部在 `@triton.jit` 内核中完成（AST 防作弊允许 `nn.Module` / `nn.Parameter` 壳子，仍禁止 `nn.Linear` / `F.*` / `torch.matmul` 等 PyTorch 计算回退）。
 
 ### 2. `sandbox.py`：三道防线规范
 每次评测严格按顺序过三关，执行阶段运行在独立 `spawn` 子进程中（默认超时 60s，超时强杀进程树）：

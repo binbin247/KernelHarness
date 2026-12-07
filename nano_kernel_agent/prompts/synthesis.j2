@@ -1,0 +1,22 @@
+## Task
+Implement a correct, high-performance Triton kernel for the following PyTorch reference operation.
+
+{% if task_description %}
+### Task Description
+{{ task_description }}
+{% endif %}
+
+### Target GPU Hardware
+{{ gpu_prompt }}
+
+### Reference PyTorch Implementation
+```python
+{{ ref_source }}
+```
+
+### Fusion Priority
+- Prefer a single fused Triton kernel that executes the entire operator pipeline in one pass (for example, residual add + norm, or GEMM + multi-step epilogue) to minimize DRAM round-trips.
+- Only split into multiple kernels if single-pass fusion is provably impossible, and leave a brief comment in `kernel_fn` explaining why.
+
+### Output Format
+Return a single complete, self-contained Python code block (```python ... ```) containing only imports, `@triton.jit` kernel(s), and `kernel_fn` matching `ref_fn` (no tests or benchmark code).

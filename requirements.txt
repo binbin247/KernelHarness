@@ -14,6 +14,7 @@ packaging>=24.0
 openai>=1.60.0
 pydantic>=2.10.0
 python-dotenv>=1.0.0
+jinja2>=3.1.0
 
 # Minimal CLI output
 rich>=13.0.0

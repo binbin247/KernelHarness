@@ -1,0 +1,34 @@
+## Task
+Fix the Triton kernel implementation below so that it passes static anti-cheat checks, compiles cleanly, and matches `ref_fn` across all main and boundary shapes.
+
+### Target GPU Hardware
+{{ gpu_prompt }}
+
+### Reference PyTorch Implementation
+```python
+{{ ref_source }}
+```
+
+### Previous Failed Implementation
+```python
+{{ failed_code }}
+```
+
+### Latest Error / Verification Failure
+```text
+{{ error_feedback }}
+```
+{% if prior_errors %}
+
+### Recent Prior Failures
+{% for err in prior_errors %}
+- {{ err }}
+{% endfor %}
+{% endif %}
+
+### Fusion Preservation
+- Fix the root cause while preserving (or extending) single-kernel fusion.
+- Do NOT lazily unfuse a pipeline into multiple kernels just to make tests pass unless fusion is provably impossible; if unfusing is unavoidable, explain the technical constraint in a brief comment.
+
+### Output Format
+Return the full corrected, self-contained implementation inside a single ```python ... ``` block containing only imports, `@triton.jit` kernel(s), and `kernel_fn` (no tests or benchmark code).

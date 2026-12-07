@@ -1,0 +1,24 @@
+## Task
+Analyze the kernel optimization attempt below and produce a concise, structured self-reflection for future rounds.
+
+### Attempt Details
+- Hypothesis: {{ hypothesis }}
+- Latency Before -> After: {{ "%.4f"|format(before_ms) }} ms -> {% if after_ms is not none %}{{ "%.4f"|format(after_ms) }} ms{% else %}FAILED{% endif %}
+{% if error %}
+- Verification / Runtime Error: {{ error }}
+{% endif %}
+
+### Hardware Profiling Context
+{{ profile_report }}
+
+### Output Format
+Respond ONLY with a valid JSON object matching this exact schema:
+```json
+{
+  "was_effective": false,
+  "diagnosis_summary": "Concise explanation of why the attempt failed or regressed",
+  "lessons": ["Concrete lesson 1"],
+  "avoid_patterns": ["Specific optimization pattern or config to avoid"],
+  "try_patterns": ["Specific promising direction to try next"]
+}
+```

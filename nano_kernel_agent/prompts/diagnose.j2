@@ -1,0 +1,32 @@
+## Task
+Analyze the GPU hardware specifications, Roofline/NCU profiling metrics, and current Triton kernel code to diagnose the primary performance bottleneck and prescribe concrete, actionable fixes.
+
+### Target GPU Hardware
+{{ gpu_prompt }}
+
+### Hardware Profiling & Roofline Analysis
+{{ profile_report }}
+
+### Current Triton Kernel
+```python
+{{ kernel_code }}
+```
+
+### Bottleneck Categories
+- `memory`: Memory bandwidth or redundant DRAM traffic is the primary limiter.
+- `compute`: SM / Tensor Core compute throughput is the primary limiter.
+- `underutilized`: Neither compute nor memory is saturated (both SOL < 60%), indicating occupancy, grid size, register/SMEM limit, coalescing, or stall issues.
+
+### Output Format
+Respond ONLY with a valid JSON object matching this exact schema (ground every claim in the provided metrics and GPU limits):
+```json
+{
+  "category": "memory",
+  "summary": "One-sentence summary of the primary bottleneck",
+  "root_cause": "Concrete root cause citing specific NCU metric values and code lines",
+  "recommended_fixes": [
+    "Actionable Triton code or @triton.autotune change 1",
+    "Actionable Triton code or @triton.autotune change 2"
+  ]
+}
+```

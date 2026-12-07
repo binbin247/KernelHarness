@@ -1,0 +1,40 @@
+## Task
+Optimize the verified Triton kernel below using the hardware profile, bottleneck diagnosis, prior attempts, and self-reflections.
+
+### Target GPU Hardware
+{{ gpu_prompt }}
+
+### Reference PyTorch Implementation
+```python
+{{ ref_source }}
+```
+
+### Current Best Triton Kernel
+- Current Best Latency: {{ "%.4f"|format(best_ms) }} ms
+- PyTorch Eager Baseline: {{ "%.4f"|format(baseline_ms) }} ms
+```python
+{{ best_code }}
+```
+
+### Hardware Profiling & Roofline Analysis
+{{ profile_report }}
+{% if diagnosis %}
+
+### Bottleneck Diagnosis & Prescription
+{{ diagnosis }}
+{% endif %}
+{% if attempt_history %}
+
+### Recent Optimization Attempts
+{{ attempt_history }}
+{% endif %}
+{% if reflexion_summary %}
+
+### Accumulated Reflexions (Lessons, Avoid / Try Patterns)
+{{ reflexion_summary }}
+{% endif %}
+
+### Output Format
+1. Start with a single line: `HYPOTHESIS: <one concise sentence describing the targeted bottleneck and concrete change>`
+2. Follow with a single complete, self-contained ```python ... ``` block containing only imports, `@triton.jit` kernel(s), and `kernel_fn` (no tests or benchmark code).
+3. Apply the diagnosis prescription, preserve single-kernel fusion, do NOT repeat Avoid Patterns, and keep exact numerical correctness on non-power-of-two boundary shapes.
