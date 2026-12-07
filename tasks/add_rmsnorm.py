@@ -1,69 +1,45 @@
-"""Memory-bound task: Fused Residual Add + RMSNorm (adapted from KernelBench L1 #36)."""
+"""Memory-bound task: Fused Residual Add + RMSNorm (KernelBench format, BF16)."""
 
 import torch
-
-TASK_META: dict[str, object] = {
-    "name": "add_rmsnorm",
-    "bound": "memory",
-    "source": "KernelBench level1/36_RMSNorm_.py (adapted to LLM residual + RMSNorm)",
-    "dtype": "bfloat16",
-    "atol": 1e-2,
-    "rtol": 1e-2,
-    "description": (
-        "Compute y = rmsnorm(x + residual, weight, eps) along the last dimension "
-        "in FP32 accumulation and cast back to BF16."
-    ),
-}
-
-MAIN_SHAPE = (32, 2048, 4096)
-EDGE_SHAPES = (
-    (17, 513, 3584),
-    (4, 127, 4096),
-)
+import torch.nn as nn
 
 
-def ref_fn(
-    x: torch.Tensor,
-    residual: torch.Tensor,
-    weight: torch.Tensor,
-    eps: float = 1e-6,
-) -> torch.Tensor:
-    """Reference PyTorch implementation of fused residual add + RMSNorm."""
-    hidden = (x + residual).float()
-    rms = torch.rsqrt(hidden.pow(2).mean(dim=-1, keepdim=True) + eps)
-    return (hidden * rms).to(x.dtype) * weight
+class Model(nn.Module):
+    """Fused residual addition followed by RMSNorm along the last dimension."""
+
+    def __init__(self, hidden_size: int, eps: float = 1e-6) -> None:
+        super().__init__()
+        self.hidden_size = hidden_size
+        self.eps = eps
+        self.weight = nn.Parameter(torch.randn(hidden_size, dtype=torch.bfloat16))
+
+    def forward(self, x: torch.Tensor, residual: torch.Tensor) -> torch.Tensor:
+        hidden = (x + residual).float()
+        rms = torch.rsqrt(hidden.pow(2).mean(dim=-1, keepdim=True) + self.eps)
+        return (hidden * rms).to(x.dtype) * self.weight
 
 
-def _make_inputs(
-    shape: tuple[int, int, int],
-    seed: int,
-    device: str = "cuda",
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    gen = torch.Generator(device=device).manual_seed(seed)
-    x = torch.randn(shape, generator=gen, device=device, dtype=torch.bfloat16)
-    residual = torch.randn(shape, generator=gen, device=device, dtype=torch.bfloat16)
-    weight = torch.randn(shape[-1], generator=gen, device=device, dtype=torch.bfloat16)
-    return (x, residual, weight)
+batch_size = 32
+seq_len = 2048
+hidden_size = 4096
+eps = 1e-6
 
 
-def get_inputs(seed: int = 0) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Primary benchmark inputs (total DRAM traffic ~1.5 GiB >> 96 MB L2)."""
-    return _make_inputs(MAIN_SHAPE, seed=seed)
+def get_inputs() -> list[torch.Tensor]:
+    x = torch.randn(batch_size, seq_len, hidden_size, dtype=torch.bfloat16)
+    residual = torch.randn(batch_size, seq_len, hidden_size, dtype=torch.bfloat16)
+    return [x, residual]
 
 
-def get_edge_inputs(
-    seed: int = 0,
-) -> list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
-    """Non-power-of-two boundary shapes to verify masking and stride handling."""
-    return [
-        _make_inputs(shape, seed=seed + i + 1) for i, shape in enumerate(EDGE_SHAPES)
-    ]
+def get_init_inputs() -> list[object]:
+    return [hidden_size, eps]
 
 
 if __name__ == "__main__":
-    inputs = get_inputs(seed=0)
-    out = ref_fn(*inputs)
-    print(f"{TASK_META['name']} main output: {tuple(out.shape)} {out.dtype}")
-    for idx, edge in enumerate(get_edge_inputs(seed=0)):
-        edge_out = ref_fn(*edge)
-        print(f"{TASK_META['name']} edge[{idx}] output: {tuple(edge_out.shape)}")
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    torch.manual_seed(0)
+    model = Model(*get_init_inputs()).to(device).eval()
+    inputs = [t.to(device) for t in get_inputs()]
+    with torch.no_grad():
+        out = model(*inputs)
+    print(f"add_rmsnorm output: {tuple(out.shape)} {out.dtype} on {device}")
