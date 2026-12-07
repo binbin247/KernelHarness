@@ -4,41 +4,17 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
-from jinja2 import UndefinedError
 
+from nano_kernel_agent import llm
 from nano_kernel_agent.llm import (
     DEFAULT_MODEL,
-    BottleneckDiagnosis,
-    CodeExtractionError,
     LlmClient,
     LlmConfig,
+    LlmResponse,
     LlmUsage,
-    Reflexion,
-    extract_hypothesis,
-    extract_json_object,
-    extract_python_code,
-    format_reflexions,
-    parse_diagnosis,
-    parse_reflexion,
-    render_prompt,
-)
-
-SAMPLE_KERNEL = (
-    "import torch\n"
-    "import triton\n"
-    "import triton.language as tl\n\n"
-    "@triton.jit\n"
-    "def _add_kernel(x_ptr, y_ptr, out_ptr, n, BLOCK: tl.constexpr):\n"
-    "    pid = tl.program_id(0)\n"
-    "    offs = pid * BLOCK + tl.arange(0, BLOCK)\n"
-    "    mask = offs < n\n"
-    "    tl.store(out_ptr + offs, tl.load(x_ptr + offs, mask=mask), mask=mask)\n\n"
-    "def kernel_fn(x, y):\n"
-    "    out = torch.empty_like(x)\n"
-    "    _add_kernel[(1,)](x, y, out, x.numel(), BLOCK=128)\n"
-    "    return out"
 )
 
 
@@ -73,175 +49,49 @@ def test_config_from_env_requires_api_key(
         LlmConfig.from_env(env_path=empty_env)
 
 
-def test_render_prompt_and_strict_undefined(tmp_path: Path) -> None:
-    assert "kernel_fn" in render_prompt("system")
+def test_client_complete_messages_temperature_and_thread_safe_usage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured_kwargs: list[dict[str, object]] = []
+    init_kwargs: dict[str, object] = {}
 
-    tpl = tmp_path / "sample.j2"
-    tpl.write_text('{"a": 1, "b": "{{ val }}"}', encoding="utf-8")
-    assert render_prompt("sample", {"val": "ok"}, prompts_dir=tmp_path) == (
-        '{"a": 1, "b": "ok"}'
-    )
-    with pytest.raises(UndefinedError):
-        render_prompt("sample", {}, prompts_dir=tmp_path)
-
-
-def test_extract_python_code_handles_thinking_multiple_blocks_and_errors() -> None:
-    reply = (
-        "<think>Draft:\n```python\nx = 1\n```\n</think>\n"
-        "Example:\n```python\ndef helper():\n    return 42\n```\n"
-        f"Final:\n```python\n{SAMPLE_KERNEL}\n```"
-    )
-    assert extract_python_code(reply) == SAMPLE_KERNEL
-    assert extract_python_code(SAMPLE_KERNEL) == SAMPLE_KERNEL
-
-    with pytest.raises(CodeExtractionError):
-        extract_python_code("<think>only thoughts</think>No code provided.")
-
-
-def test_extract_hypothesis() -> None:
-    reply = (
-        "<think>checking NCU</think>\n"
-        "**HYPOTHESIS**: Use PID swizzling with GROUP_SIZE_M=8 for L2 reuse.\n"
-        "```python\nprint(1)\n```"
-    )
-    assert (
-        extract_hypothesis(reply)
-        == "Use PID swizzling with GROUP_SIZE_M=8 for L2 reuse."
-    )
-    assert (
-        extract_hypothesis("Fuse epilogue into registers.\n```python\npass\n```")
-        == "Fuse epilogue into registers."
-    )
-
-
-def test_parse_diagnosis_and_reflexion_with_fallbacks() -> None:
-    diag_raw = (
-        "<think>Memory SOL 88%</think>\n"
-        '{"category": "MEMORY", "summary": "DRAM limited",'
-        ' "root_cause": "Unfused intermediate writes",'
-        ' "recommended_fixes": ["Vectorize loads", "FP32 accumulation"]}'
-    )
-    diag = parse_diagnosis(diag_raw, usage=LlmUsage(8, 12, 20))
-    assert diag == BottleneckDiagnosis(
-        category="memory",
-        summary="DRAM limited",
-        root_cause="Unfused intermediate writes",
-        recommended_fixes=("Vectorize loads", "FP32 accumulation"),
-        usage=LlmUsage(8, 12, 20),
-    )
-    assert "Category: MEMORY" in diag.to_prompt()
-    assert parse_diagnosis('{"category": "weird"}').category == "underutilized"
-    assert parse_diagnosis("not json").category == "underutilized"
-
-    ref_raw = (
-        "<think>{not json}</think>\n"
-        '{"was_effective": false, "diagnosis_summary": "SMEM {overflow}",'
-        ' "lessons": ["Keep SMEM <= 96KB"], "avoid_patterns": ["num_stages=5"],'
-        ' "try_patterns": ["num_stages=3"]}'
-    )
-    assert extract_json_object(ref_raw)["diagnosis_summary"] == "SMEM {overflow}"
-    ref = parse_reflexion(ref_raw, usage=LlmUsage(10, 20, 30))
-    assert not ref.was_effective
-    assert ref.avoid_patterns == ("num_stages=5",)
-    assert ref.try_patterns == ("num_stages=3",)
-
-    fallback = parse_reflexion("totally broken response")
-    assert not fallback.was_effective
-    assert "totally broken response" in fallback.diagnosis_summary
-
-
-def test_format_reflexions_deduplicates_case_insensitively() -> None:
-    r1 = Reflexion(False, "slower", ("Check occupancy",), ("num_stages=5",), ("Vec",))
-    r2 = Reflexion(
-        False,
-        "failed",
-        ("check occupancy", "FP32 accum"),
-        ("NUM_STAGES=5", "BLOCK_M=256"),
-        ("vec",),
-    )
-    summary = format_reflexions([r1, r2])
-    assert summary.lower().count("num_stages=5") == 1
-    assert "BLOCK_M=256" in summary and "FP32 accum" in summary
-    assert format_reflexions([]) == ""
-
-
-def test_client_all_five_flows_and_thread_safe_usage() -> None:
-    cfg = LlmConfig(model=DEFAULT_MODEL, api_key="dummy")
-    seen_prompts: list[str] = []
-
-    def fake_complete(messages: list[dict[str, str]]) -> tuple[str, LlmUsage]:
-        user_msg = messages[1]["content"]
-        seen_prompts.append(user_msg)
-        if '"recommended_fixes"' in user_msg:
-            diag_json = (
-                '{"category": "memory", "summary": "BW bound",'
-                ' "root_cause": "Unfused", "recommended_fixes": ["Fuse"]}'
+    class FakeCompletions:
+        def create(self, **kwargs: object) -> object:
+            captured_kwargs.append(kwargs)
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content="OK"))],
+                usage=SimpleNamespace(
+                    prompt_tokens=10, completion_tokens=5, total_tokens=15
+                ),
             )
-            return diag_json, LlmUsage(5, 5, 10)
-        if '"avoid_patterns"' in user_msg:
-            ref_json = (
-                '{"was_effective": false, "diagnosis_summary": "slower",'
-                ' "lessons": ["L1"], "avoid_patterns": ["A1"],'
-                ' "try_patterns": ["T1"]}'
-            )
-            return ref_json, LlmUsage(5, 10, 15)
-        reply = f"HYPOTHESIS: Fuse epilogue.\n```python\n{SAMPLE_KERNEL}\n```"
-        return reply, LlmUsage(10, 20, 30)
 
-    client = LlmClient(cfg, complete_fn=fake_complete)
+    class FakeOpenAI:
+        def __init__(self, **kwargs: object) -> None:
+            init_kwargs.update(kwargs)
+            self.chat = SimpleNamespace(completions=FakeCompletions())
+
+    monkeypatch.setattr(llm, "OpenAI", FakeOpenAI)
+
+    cfg = LlmConfig(model=DEFAULT_MODEL, api_key="dummy", max_retries=4)
+    client = LlmClient(cfg)
+    assert init_kwargs["max_retries"] == 4
+
+    res = client.complete("hello")
+    assert res == LlmResponse(text="OK", usage=LlmUsage(10, 5, 15))
+    assert captured_kwargs[-1]["messages"] == [{"role": "user", "content": "hello"}]
+    assert "temperature" not in captured_kwargs[-1]
+
+    client_temp = LlmClient(
+        LlmConfig(model=DEFAULT_MODEL, api_key="dummy", temperature=0.3)
+    )
+    client_temp.complete("hi", system_prompt="sys")
+    assert captured_kwargs[-1]["messages"] == [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "hi"},
+    ]
+    assert captured_kwargs[-1]["temperature"] == 0.3
 
     with ThreadPoolExecutor(max_workers=4) as pool:
-        codes = list(
-            pool.map(
-                lambda _: (
-                    client.synthesize_kernel(
-                        ref_source="def ref_fn(x, y): return x + y",
-                        task_description="add",
-                        gpu_prompt="L40S sm_89",
-                    ).code
-                ),
-                range(4),
-            )
-        )
-    assert all(c == SAMPLE_KERNEL for c in codes)
-
-    repaired = client.repair_kernel(
-        ref_source="def ref_fn(x, y): return x + y",
-        failed_code="def kernel_fn(x, y): pass",
-        error_feedback="mask error",
-        gpu_prompt="L40S sm_89",
-        prior_errors=["SyntaxError"],
-    )
-    assert repaired.code == SAMPLE_KERNEL
-    assert "unfuse" in seen_prompts[-1] and "SyntaxError" in seen_prompts[-1]
-
-    diag = client.diagnose_bottleneck(
-        gpu_prompt="L40S sm_89",
-        profile_report="Memory SOL 88%",
-        kernel_code=SAMPLE_KERNEL,
-    )
-    assert diag.category == "memory"
-
-    opt = client.optimize_kernel(
-        ref_source="def ref_fn(x, y): return x + y",
-        best_code=SAMPLE_KERNEL,
-        best_ms=1.0,
-        baseline_ms=2.0,
-        profile_report="Memory SOL 88%",
-        gpu_prompt="L40S sm_89",
-        diagnosis=diag.to_prompt(),
-    )
-    assert opt.hypothesis == "Fuse epilogue."
-    assert "Category: MEMORY" in seen_prompts[-1]
-    assert "Accumulated Reflexions" not in seen_prompts[-1]
-
-    ref = client.reflect(
-        hypothesis=opt.hypothesis,
-        before_ms=1.0,
-        after_ms=None,
-        profile_report="Memory SOL 88%",
-        error="OOM",
-    )
-    assert ref.avoid_patterns == ("A1",)
-    assert "FAILED" in seen_prompts[-1] and "OOM" in seen_prompts[-1]
-    assert client.total_usage == LlmUsage(70, 135, 205)
+        results = list(pool.map(lambda i: client.complete(f"msg-{i}"), range(4)))
+    assert all(r.text == "OK" for r in results)
+    assert client.total_usage == LlmUsage(50, 25, 75)
