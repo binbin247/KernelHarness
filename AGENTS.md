@@ -12,7 +12,7 @@ Treat core parts and paths of the code much more carefully than others. Changes 
 
 #### Core Files
 
-No source modules exist yet; add actual critical file paths here as they are introduced under `nano_kernel_agent/`.
+- `nano_kernel_agent/gpu_specs.py`: Dynamic GPU property probing, lightweight static datasheet supplement table, and architecture Playbooks (`sm_89`/`sm_90`/`sm_80`/`sm_86`).
 
 ### Bug Fixes
 

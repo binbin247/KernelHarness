@@ -84,7 +84,8 @@ nano_kernel_agent/
 │   └── agent-workflow.md       # 环境、命令与 lint 规范
 ├── nano_kernel_agent/          # 核心包（6 个文件，~700–800 行）
 │   ├── __init__.py
-│   ├── task.py                 # 自包含任务加载 + 动态 GPU 硬件画像与 Playbook
+│   ├── gpu_specs.py            # 动态 GPU 探测 + 轻量静态规格补充表（L40S/H800/H100/A100/4090/3090）+ 架构 Playbook
+│   ├── task.py                 # 自包含任务加载与任务元信息封装
 │   ├── sandbox.py              # AST 防作弊 + spawn 子进程精度校验 + 动态刷 L2 测速
 │   ├── profiler.py             # NVTX 精准圈选 NCU 采集 + 12 指标解析 + Roofline 三分类
 │   ├── llm.py                  # OpenAI-compatible 客户端 + 4 套核心 Prompt 与解析器
