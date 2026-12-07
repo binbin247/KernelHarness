@@ -88,11 +88,11 @@ nano_kernel_agent/
 │   ├── task.py                 # 自包含任务加载与任务元信息封装
 │   ├── sandbox.py              # AST 防作弊 + spawn 子进程精度校验 + 动态刷 L2 测速
 │   ├── profiler.py             # NVTX 精准圈选 NCU 采集 + 12 指标解析 + Roofline 三分类
-│   ├── prompts/                # 纯 Jinja2 模板目录（system/synthesis/repair/diagnose/optimize/reflexion.j2）
+│   ├── prompt_templates/       # 纯 Jinja2 模板目录（system/synthesis/repair/diagnose/optimize/reflexion.j2）
 │   ├── prompt_manager.py       # Jinja2 模板渲染与结构化输出解析（代码/假设/诊断/反思）
 │   ├── llm.py                  # 极简 OpenAI-compatible completion 客户端（LlmClient/LlmResponse）
 │   ├── agent.py                # Phase 1 并发合成修复 + Phase 2 硬件引导优化/回滚/Reflexion
-│   └── cli.py                  # 命令行入口 + 基线对比表 + runs/ 落盘
+│   └── cli.py                  # 命令行入口（含 UTF-8 stdout reconfigure）+ 基线对比表 + runs/ 落盘
 ├── tasks/                      # 标准 KernelBench 格式自包含任务
 │   ├── add_rmsnorm.py          # Memory-bound: Residual Add + RMSNorm (BF16)
 │   ├── matmul_gemm.py          # Compute-bound: Square GEMM (KernelBench L1 #1, BF16)
@@ -113,7 +113,7 @@ LLM 生成的候选 Triton 文件对应遵循 KernelBench 的 `ModelNew` 契约�
 每次评测严格按顺序过三关，执行阶段运行在独立 `spawn` 子进程中（默认超时 60s，超时强杀进程树）：
 1. **Gate 1 — AST 静态防作弊**（父进程执行）：
    - 必须存在 `@triton.jit` 装饰函数；
-   - 禁止导入或调用 `torch.nn`、`F.*`、`torch.ops.aten` 及 `torch.matmul/mm/bmm/einsum/softmax/layer_norm/rms_norm/gelu/silu/relu` 等高层算子回退；
+   - 允许 `class ModelNew(nn.Module)` 与 `__init__` 中的权重容器定义以对齐 `state_dict()`，但严禁在 `forward()` 及辅助函数中调用任何 `nn.Module` 计算层、`F.*`、`torch.ops.aten` 及 `torch.matmul/mm/bmm/einsum/softmax/layer_norm/rms_norm/gelu/silu/relu` 等高层算子回退；
    - 禁止 `inspect`、`sys._getframe`、`globals()`、`locals()`、`__import__`、`getattr(torch, ...)`、`eval`/`exec`；
    - 禁止在候选代码中调用 `torch.cuda.Event`、`synchronize`、`Stream` 等计时/同步篡改原语。
 2. **Gate 2 — 多 Shape / 多 Seed 精度校验**：

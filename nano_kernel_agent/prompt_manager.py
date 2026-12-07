@@ -11,7 +11,7 @@ from pathlib import Path
 
 from jinja2 import Environment, FileSystemLoader, StrictUndefined
 
-PROMPTS_DIR = Path(__file__).resolve().parent / "prompts"
+TEMPLATES_DIR = Path(__file__).resolve().parent / "prompt_templates"
 BOTTLENECK_CATEGORIES = frozenset({"memory", "compute", "underutilized"})
 
 _THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
@@ -61,9 +61,9 @@ class Reflexion:
 
 
 @lru_cache(maxsize=8)
-def _jinja_env(prompts_dir: Path) -> Environment:
+def _jinja_env(templates_dir: Path) -> Environment:
     return Environment(
-        loader=FileSystemLoader(prompts_dir),
+        loader=FileSystemLoader(templates_dir),
         undefined=StrictUndefined,
         trim_blocks=True,
         lstrip_blocks=True,
@@ -74,10 +74,10 @@ def _jinja_env(prompts_dir: Path) -> Environment:
 def render_prompt(
     name: str,
     context: Mapping[str, object] | None = None,
-    prompts_dir: Path = PROMPTS_DIR,
+    templates_dir: Path = TEMPLATES_DIR,
 ) -> str:
-    """Render `prompts_dir/<name>.j2` with strict undefined checking."""
-    template = _jinja_env(prompts_dir.resolve()).get_template(f"{name}.j2")
+    """Render `templates_dir/<name>.j2` with strict undefined checking."""
+    template = _jinja_env(templates_dir.resolve()).get_template(f"{name}.j2")
     return template.render(**(context or {})).strip()
 
 
@@ -92,19 +92,19 @@ def extract_python_code(text: str) -> str:
     blocks = [b for m in _CODE_FENCE_RE.finditer(cleaned) if (b := m.group(1).strip())]
     if blocks:
         for pred in (
-            lambda b: "def kernel_fn" in b and "@triton.jit" in b,
-            lambda b: "def kernel_fn" in b,
+            lambda b: "class ModelNew" in b and "@triton.jit" in b,
+            lambda b: "class ModelNew" in b,
         ):
             if matched := [b for b in blocks if pred(b)]:
                 return matched[-1]
         return max(blocks, key=len)
 
-    if "def kernel_fn" in cleaned:
+    if "class ModelNew" in cleaned:
         return cleaned
-    raise CodeExtractionError("No Python code block or `def kernel_fn` found in reply")
+    raise CodeExtractionError("No Python code block or `class ModelNew` found in reply")
 
 
-def extract_hypothesis(text: str, max_chars: int = 240) -> str:
+def extract_hypothesis(text: str, max_chars: int = 400) -> str:
     """Extract a concise one-line optimization hypothesis from an LLM response."""
     cleaned = strip_thinking(text)
     if match := _HYPOTHESIS_RE.search(cleaned):

@@ -44,7 +44,7 @@ class LlmConfig:
     api_key: str
     base_url: str | None = None
     temperature: float | None = None
-    timeout_s: float = 300.0
+    timeout_s: float = 600.0
     max_retries: int = 5
 
     def __post_init__(self) -> None:

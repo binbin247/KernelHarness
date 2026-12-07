@@ -14,7 +14,7 @@ Treat core parts and paths of the code much more carefully than others. Changes 
 
 - `nano_kernel_agent/gpu_specs.py`: Dynamic GPU property probing, lightweight static datasheet supplement table, and architecture Playbooks (`sm_89`/`sm_90`/`sm_80`/`sm_86`).
 - `nano_kernel_agent/llm.py`: Minimal OpenAI-compatible chat completion client (`LlmConfig`, `LlmClient`, `LlmResponse`, `LlmUsage`).
-- `nano_kernel_agent/prompt_manager.py`: Jinja2 prompt renderer and structured output parsers for `nano_kernel_agent/prompts/*.j2`.
+- `nano_kernel_agent/prompt_manager.py`: Jinja2 prompt renderer and structured output parsers for `nano_kernel_agent/prompt_templates/*.j2`.
 
 ### Bug Fixes
 

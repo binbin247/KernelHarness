@@ -22,6 +22,7 @@ from nano_kernel_agent.prompt_manager import (
 
 SAMPLE_KERNEL = (
     "import torch\n"
+    "import torch.nn as nn\n"
     "import triton\n"
     "import triton.language as tl\n\n"
     "@triton.jit\n"
@@ -30,15 +31,16 @@ SAMPLE_KERNEL = (
     "    offs = pid * BLOCK + tl.arange(0, BLOCK)\n"
     "    mask = offs < n\n"
     "    tl.store(out_ptr + offs, tl.load(x_ptr + offs, mask=mask), mask=mask)\n\n"
-    "def kernel_fn(x, y):\n"
-    "    out = torch.empty_like(x)\n"
-    "    _add_kernel[(1,)](x, y, out, x.numel(), BLOCK=128)\n"
-    "    return out"
+    "class ModelNew(nn.Module):\n"
+    "    def forward(self, x, y):\n"
+    "        out = torch.empty_like(x)\n"
+    "        _add_kernel[(1,)](x, y, out, x.numel(), BLOCK=128)\n"
+    "        return out"
 )
 
 
 def test_render_all_templates_and_strict_undefined(tmp_path: Path) -> None:
-    assert "kernel_fn" in render_prompt("system")
+    assert "ModelNew" in render_prompt("system")
 
     syn = render_prompt(
         "synthesis",
@@ -102,11 +104,11 @@ def test_render_all_templates_and_strict_undefined(tmp_path: Path) -> None:
 
     tpl = tmp_path / "sample.j2"
     tpl.write_text('{"a": 1, "b": "{{ val }}"}', encoding="utf-8")
-    assert render_prompt("sample", {"val": "ok"}, prompts_dir=tmp_path) == (
+    assert render_prompt("sample", {"val": "ok"}, templates_dir=tmp_path) == (
         '{"a": 1, "b": "ok"}'
     )
     with pytest.raises(UndefinedError):
-        render_prompt("sample", {}, prompts_dir=tmp_path)
+        render_prompt("sample", {}, templates_dir=tmp_path)
 
 
 def test_extract_python_code_and_hypothesis() -> None:

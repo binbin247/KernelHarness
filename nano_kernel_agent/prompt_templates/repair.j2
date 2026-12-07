@@ -1,15 +1,15 @@
 ## Task
-Fix the Triton kernel implementation below so that it passes static anti-cheat checks, compiles cleanly, and matches `ref_fn` across all main and boundary shapes.
+Fix the Triton `ModelNew` implementation below so that it passes static anti-cheat checks, loads weights identically from `Model.state_dict()`, compiles cleanly, and matches `Model` across all main and boundary shapes.
 
 ### Target GPU Hardware
 {{ gpu_prompt }}
 
-### Reference PyTorch Implementation
+### Reference PyTorch Task (`Model`)
 ```python
 {{ ref_source }}
 ```
 
-### Previous Failed Implementation
+### Previous Failed Implementation (`ModelNew`)
 ```python
 {{ failed_code }}
 ```
@@ -31,4 +31,4 @@ Fix the Triton kernel implementation below so that it passes static anti-cheat c
 - Do NOT lazily unfuse a pipeline into multiple kernels just to make tests pass unless fusion is provably impossible; if unfusing is unavoidable, explain the technical constraint in a brief comment.
 
 ### Output Format
-Return the full corrected, self-contained implementation inside a single ```python ... ``` block containing only imports, `@triton.jit` kernel(s), and `kernel_fn` (no tests or benchmark code).
+Return the full corrected, self-contained implementation inside a single ```python ... ``` block containing only imports, `@triton.jit` kernel(s), and `class ModelNew(nn.Module)` (no tests or benchmark code).
