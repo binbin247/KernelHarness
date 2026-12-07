@@ -1,0 +1,25 @@
+# Dependencies for nano-KernelAgent (pure Triton prototype)
+# Tested with Python 3.12.16 on Linux x86_64 (Ubuntu 20.04 / GLIBC 2.31, NVIDIA L40S SM89).
+# Uses Aliyun PyPI mirror for fast, reliable downloads in domestic/restricted networks.
+--index-url https://mirrors.aliyun.com/pypi/simple
+
+# GPU runtime, Triton compilation, and isolated benchmarking
+torch>=2.14.0
+triton>=3.8.0
+numpy>=2.0.0
+ninja>=1.11.0
+packaging>=24.0
+
+# OpenAI-compatible LLM client, structured contracts, and env config
+openai>=1.60.0
+pydantic>=2.10.0
+python-dotenv>=1.0.0
+
+# Minimal CLI output
+rich>=13.0.0
+
+# Testing, linting, and pre-commit (pinned to match .pre-commit-config.yaml and Ubuntu 20.04 git 2.25.1)
+pytest>=8.0.0
+ruff==0.17.2
+# Ubuntu 20.04 ships git 2.25.1; pre-commit>=4.6 uses `git ls-files --deduplicate` (git>=2.31)
+pre-commit>=4.0,<4.6

@@ -1,0 +1,46 @@
+# Agent Instructions for nano-KernelAgent
+
+## Design Principles
+
+This is your project and your codebase: keep it clean, transparent, and minimal. `nano-KernelAgent` is a compact prototype distilling the core ideas of `meta-pytorch/KernelAgent` into a small, readable pure-Triton codebase (~6 core modules). When making any change, consider how maintainability and readability would be affected if many similar changes were made over time.
+
+### New Features and Functionality
+
+Avoid "bolting on" new functionality to the existing structure; think deeply about how it can be incorporated in the cleanest and least invasive way. For example, would it make sense to generalize something existing that is similar or analogous? Look for unification opportunities. Use abstractions sparingly, where they provide a significant benefit.
+
+Treat core parts and paths of the code much more carefully than others. Changes for uncommon or non-default functionality must introduce no, or extremely minimal, code in core files; encapsulate the corresponding logic separately.
+
+#### Core Files
+
+No source modules exist yet; add actual critical file paths here as they are introduced under `nano_kernel_agent/`.
+
+### Bug Fixes
+
+When diagnosing and fixing bugs, it is crucial to deeply understand the underlying reason for the problem and address it, rather than just fixing the symptoms. This could be a flaw or oversight in the design. Often the best place for the fix is a different component or layer than the one in which the bug materializes.
+
+Once the root cause is properly understood, consider whether it is a specific case of something more general that should be fixed, and check for similar or analogous occurrences of the same problem elsewhere in the codebase.
+
+### All Changes
+
+For features, fixes, and optimizations alike, make changes as minimal and simple as possible. This applies both to the design and approach, which should be as elegant as possible, and to the actual lines of code and syntax. Choose syntax that minimizes the number of lines of code without hurting readability, taking the formatter rules and the 88-character line limit for Python into account. Minimal means the simplest resulting codebase, not the smallest diff: a small refactor that removes a special case beats a shorter patch that adds one.
+
+Do not hardcode GPU-specific specs (such as L40S GDDR6 bandwidth, L2 size, or SM count) inside agent logic or benchmarks; always read them dynamically from device properties and architecture profiles so the codebase stays portable from NVIDIA L40S (`sm_89`) to H800 (`sm_90`). Kernel evaluation and benchmarking must always run in isolated `spawn` subprocesses with dynamic L2 cache flushing (> 2.5x target L2 size), AST anti-reward-hacking checks, and multi-shape/multi-seed correctness verification.
+
+For Python, annotate function parameters and return values using modern native syntax (e.g., `list[T]`, `X | None`), and avoid unnecessary `Any`.
+
+Use code comments and docstrings sparingly and keep them minimal; in particular, avoid any historical context or decisions made while developing the change, which belong in the commit message or PR description.
+
+Order definitions so the file reads top-down: primitives and direct implementations first, then compositions that depend on them. Avoid making the reader jump forward to understand the definition they are reading.
+
+### Workflow
+
+- **Before editing**, for anything beyond a trivial change, state the root cause or need, the existing mechanism you will extend, and any core files affected. If core files must change, first look for a design where they don't; when working interactively, agree on substantial core changes with the user before making them.
+- **Before finishing**, reread the full diff and remove anything not needed. Every line added to a core file must be justified.
+
+## Commands
+
+Use `uv` and tools under `.venv/bin/` (e.g., `.venv/bin/python`, `.venv/bin/pre-commit`); never system `python3`, bare `pip`, or global tool binaries. Run `.venv/bin/pre-commit run` before committing. Environment setup, project runtime rules, tests, linting, docstring format, and commit conventions are in the agent workflow guide (`docs/agent-workflow.md`).
+
+For Python, pre-commit runs `ruff-check` before `ruff-format`. Both use `ruff.toml`.
+
+For Shell scripts, pre-commit runs `shellcheck`.

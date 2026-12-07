@@ -1,0 +1,56 @@
+# Ruff prioritizes ruff.toml over pyproject.toml without merging; do not add [tool.ruff] to pyproject.toml.
+line-length = 88
+target-version = "py312"
+
+[lint]
+select = [
+    # pydocstyle
+    "D",
+    # pycodestyle
+    "E",
+    # Pyflakes
+    "F",
+    # pyupgrade
+    "UP",
+    # flake8-bugbear
+    "B",
+    # flake8-implicit-str-concat
+    "ISC",
+    # flake8-simplify
+    "SIM",
+    # isort
+    "I",
+    # flake8-logging-format
+    "G",
+    # flake8-no-pep420
+    "INP",
+    # unused noqa directives
+    "RUF100",
+]
+ignore = [
+    # don't enforce that everything has a docstring
+    "D100", "D101", "D102", "D103", "D104", "D105", "D106", "D107",
+    # unwanted pydocstyle rules
+    "D205", "D209", "D301", "D400", "D401", "D404", "D415",
+    # incompatible pydocstyle pairs; pin the half `ruff` already picks
+    "D203", "D213",
+    # lambda expression assignment
+    "E731",
+    # zip without `strict=`
+    "B905",
+    # conflicts with `ruff format`
+    "ISC001",
+]
+
+[lint.per-file-ignores]
+"!nano_kernel_agent/**" = ["INP"]
+# packages re-export their submodules
+"nano_kernel_agent/**/__init__.py" = ["F403"]
+# test args are mostly pytest fixtures, which don't benefit from descriptions
+"tests/**" = ["D417"]
+
+[lint.pydocstyle]
+ignore-var-parameters = true
+
+[format]
+docstring-code-format = true
