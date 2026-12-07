@@ -11,8 +11,6 @@ from pathlib import Path
 from dotenv import load_dotenv
 from openai import OpenAI
 
-DEFAULT_MODEL = "deepseek/deepseek-v4.1-flash"
-
 
 @dataclass(frozen=True, slots=True)
 class LlmUsage:
@@ -46,8 +44,14 @@ class LlmConfig:
     api_key: str
     base_url: str | None = None
     temperature: float | None = None
-    timeout_s: float = 120.0
-    max_retries: int = 3
+    timeout_s: float = 300.0
+    max_retries: int = 5
+
+    def __post_init__(self) -> None:
+        if not self.api_key.strip():
+            raise ValueError("OPENAI_API_KEY is required (set in .env or environment)")
+        if not self.model.strip():
+            raise ValueError("OPENAI_MODEL is required (pass model or set in .env)")
 
     @classmethod
     def from_env(
@@ -60,10 +64,9 @@ class LlmConfig:
         """Load gateway settings from `.env` and environment variables."""
         load_dotenv(dotenv_path=env_path, override=False)
         key = os.getenv("OPENAI_API_KEY", "").strip()
-        if not key:
-            raise ValueError("OPENAI_API_KEY is required (set in .env or environment)")
+        resolved_model = (model or os.getenv("OPENAI_MODEL", "")).strip()
         return cls(
-            model=model or os.getenv("OPENAI_MODEL", "").strip() or DEFAULT_MODEL,
+            model=resolved_model,
             api_key=key,
             base_url=os.getenv("OPENAI_BASE_URL", "").strip() or None,
             temperature=temperature,
@@ -109,6 +112,8 @@ class LlmClient:
         )
         with self._usage_lock:
             self._total_usage = self._total_usage + usage
+        if not resp.choices:
+            raise RuntimeError("LLM returned empty choices")
         return LlmResponse(text=resp.choices[0].message.content or "", usage=usage)
 
     def complete(
@@ -116,7 +121,7 @@ class LlmClient:
     ) -> LlmResponse:
         """Send a single-turn completion request with an optional system prompt."""
         messages: list[dict[str, str]] = []
-        if system_prompt is not None:
+        if system_prompt:
             messages.append({"role": "system", "content": system_prompt})
         messages.append({"role": "user", "content": user_prompt})
         return self.chat(messages)

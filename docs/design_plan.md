@@ -88,7 +88,8 @@ nano_kernel_agent/
 │   ├── task.py                 # 自包含任务加载与任务元信息封装
 │   ├── sandbox.py              # AST 防作弊 + spawn 子进程精度校验 + 动态刷 L2 测速
 │   ├── profiler.py             # NVTX 精准圈选 NCU 采集 + 12 指标解析 + Roofline 三分类
-│   ├── prompts/                # Jinja2 模板（*.j2）+ 渲染与结构化输出解析（__init__.py）
+│   ├── prompts/                # 纯 Jinja2 模板目录（system/synthesis/repair/diagnose/optimize/reflexion.j2）
+│   ├── prompt_manager.py       # Jinja2 模板渲染与结构化输出解析（代码/假设/诊断/反思）
 │   ├── llm.py                  # 极简 OpenAI-compatible completion 客户端（LlmClient/LlmResponse）
 │   ├── agent.py                # Phase 1 并发合成修复 + Phase 2 硬件引导优化/回滚/Reflexion
 │   └── cli.py                  # 命令行入口 + 基线对比表 + runs/ 落盘

@@ -11,7 +11,7 @@ from pathlib import Path
 
 from jinja2 import Environment, FileSystemLoader, StrictUndefined
 
-PROMPTS_DIR = Path(__file__).resolve().parent
+PROMPTS_DIR = Path(__file__).resolve().parent / "prompts"
 BOTTLENECK_CATEGORIES = frozenset({"memory", "compute", "underutilized"})
 
 _THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)

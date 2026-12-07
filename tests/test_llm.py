@@ -10,7 +10,6 @@ import pytest
 
 from nano_kernel_agent import llm
 from nano_kernel_agent.llm import (
-    DEFAULT_MODEL,
     LlmClient,
     LlmConfig,
     LlmResponse,
@@ -26,27 +25,35 @@ def test_config_from_env_loads_dotenv_and_defaults(
 
     env_file = tmp_path / ".env"
     env_file.write_text(
-        "OPENAI_API_KEY=test-key\nOPENAI_BASE_URL=https://gw.local/v1\n",
+        "OPENAI_API_KEY=test-key\n"
+        "OPENAI_BASE_URL=https://gw.local/v1\n"
+        "OPENAI_MODEL=test/model\n",
         encoding="utf-8",
     )
 
     cfg = LlmConfig.from_env(env_path=env_file)
     assert cfg.api_key == "test-key"
     assert cfg.base_url == "https://gw.local/v1"
-    assert cfg.model == DEFAULT_MODEL
+    assert cfg.model == "test/model"
     assert cfg.temperature is None
     assert LlmConfig.from_env("custom/model", env_path=env_file).model == "custom/model"
 
 
-def test_config_from_env_requires_api_key(
+def test_config_from_env_requires_api_key_and_model(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_MODEL", raising=False)
+
     empty_env = tmp_path / ".env"
     empty_env.write_text("", encoding="utf-8")
-
     with pytest.raises(ValueError, match="OPENAI_API_KEY"):
         LlmConfig.from_env(env_path=empty_env)
+
+    no_model_env = tmp_path / ".env.nomodel"
+    no_model_env.write_text("OPENAI_API_KEY=test-key\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="OPENAI_MODEL"):
+        LlmConfig.from_env(env_path=no_model_env)
 
 
 def test_client_complete_messages_temperature_and_thread_safe_usage(
@@ -72,7 +79,7 @@ def test_client_complete_messages_temperature_and_thread_safe_usage(
 
     monkeypatch.setattr(llm, "OpenAI", FakeOpenAI)
 
-    cfg = LlmConfig(model=DEFAULT_MODEL, api_key="dummy", max_retries=4)
+    cfg = LlmConfig(model="test/model", api_key="dummy", max_retries=4)
     client = LlmClient(cfg)
     assert init_kwargs["max_retries"] == 4
 
@@ -82,7 +89,7 @@ def test_client_complete_messages_temperature_and_thread_safe_usage(
     assert "temperature" not in captured_kwargs[-1]
 
     client_temp = LlmClient(
-        LlmConfig(model=DEFAULT_MODEL, api_key="dummy", temperature=0.3)
+        LlmConfig(model="test/model", api_key="dummy", temperature=0.3)
     )
     client_temp.complete("hi", system_prompt="sys")
     assert captured_kwargs[-1]["messages"] == [
@@ -95,3 +102,21 @@ def test_client_complete_messages_temperature_and_thread_safe_usage(
         results = list(pool.map(lambda i: client.complete(f"msg-{i}"), range(4)))
     assert all(r.text == "OK" for r in results)
     assert client.total_usage == LlmUsage(50, 25, 75)
+
+    client.complete("no-sys", system_prompt="")
+    assert captured_kwargs[-1]["messages"] == [{"role": "user", "content": "no-sys"}]
+
+
+def test_client_raises_on_empty_choices(monkeypatch: pytest.MonkeyPatch) -> None:
+    class EmptyOpenAI:
+        def __init__(self, **_: object) -> None:
+            self.chat = SimpleNamespace(
+                completions=SimpleNamespace(
+                    create=lambda **__: SimpleNamespace(choices=[], usage=None)
+                )
+            )
+
+    monkeypatch.setattr(llm, "OpenAI", EmptyOpenAI)
+    client = LlmClient(LlmConfig(model="test/model", api_key="dummy"))
+    with pytest.raises(RuntimeError, match="empty choices"):
+        client.complete("hello")
