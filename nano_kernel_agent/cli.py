@@ -26,17 +26,8 @@ from nano_kernel_agent.agent import (
 from nano_kernel_agent.evaluation import EvalConfig
 from nano_kernel_agent.gpu_specs import probe_gpu_profile
 from nano_kernel_agent.llm import LlmClient, LlmConfig
-from nano_kernel_agent.optimizer import (
-    OptimizationConfig,
-    OptRoundRecord,
-    format_round,
-)
-from nano_kernel_agent.synthesizer import (
-    AttemptRecord,
-    SynthesisConfig,
-    configure_utf8_stdio,
-    format_attempt,
-)
+from nano_kernel_agent.optimizer import OptimizationConfig, OptRoundRecord
+from nano_kernel_agent.synthesizer import AttemptRecord, SynthesisConfig
 
 _ANSI_ESCAPE_RE = re.compile(
     r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))"
@@ -127,6 +118,48 @@ def _capture_run_log(run_dir: Path | None) -> Iterator[None]:
                         log_file.write(traceback.format_exc())
                         log_file.flush()
                 raise
+
+
+def configure_utf8_stdio() -> None:
+    """Configure stdout/stderr to UTF-8 so Unicode output works on ASCII locales."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            reconfigure(encoding="utf-8", errors="replace")
+
+
+def _short_error(stage: str, error: str, max_chars: int = 180) -> str:
+    lines = [ln.strip() for ln in error.splitlines() if ln.strip()]
+    tail = lines[-1] if lines else "unknown error"
+    return f"[{stage}] {tail[:max_chars]}"
+
+
+def format_attempt(rec: AttemptRecord) -> str:
+    """Format one synthesis/repair attempt into a concise one-line status string."""
+    res = rec.eval_result
+    kind = "synthesis" if rec.attempt == 0 else f"repair {rec.attempt}"
+    if res.passed:
+        ms_s = f"{res.median_ms:.3f} ms" if res.median_ms is not None else "n/a"
+        return f"[{kind}] PASSED | median={ms_s}"
+    return f"[{kind}] FAILED {_short_error(res.stage, res.error)}"
+
+
+def format_round(rec: OptRoundRecord) -> str:
+    """Format one optimization round into a concise one-line status string."""
+    hyp = f" | {rec.hypothesis}" if rec.hypothesis else ""
+    if rec.accepted and rec.after_ms is not None:
+        gain = (rec.before_ms - rec.after_ms) / rec.before_ms * 100.0
+        return (
+            f"[round {rec.round_idx}] ACCEPTED "
+            f"{rec.before_ms:.3f} -> {rec.after_ms:.3f} ms (+{gain:.1f}%){hyp}"
+        )
+    if rec.eval_result.passed and rec.after_ms is not None:
+        return (
+            f"[round {rec.round_idx}] REJECTED "
+            f"{rec.before_ms:.3f} -> {rec.after_ms:.3f} ms{hyp}"
+        )
+    err = _short_error(rec.eval_result.stage, rec.eval_result.error)
+    return f"[round {rec.round_idx}] FAILED {err}{hyp}"
 
 
 def _print_status(msg: str) -> None:

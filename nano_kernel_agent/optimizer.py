@@ -2,16 +2,13 @@
 
 from __future__ import annotations
 
-import argparse
-import sys
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from datetime import datetime
 from pathlib import Path
 
 from nano_kernel_agent.evaluation import EvalConfig, EvaluationResult, evaluate_kernel
 from nano_kernel_agent.gpu_specs import GpuProfile, probe_gpu_profile
-from nano_kernel_agent.llm import LlmClient, LlmConfig
+from nano_kernel_agent.llm import LlmClient
 from nano_kernel_agent.profiling import ProfileResult, profile_kernel
 from nano_kernel_agent.prompts import (
     BottleneckDiagnosis,
@@ -25,7 +22,6 @@ from nano_kernel_agent.prompts import (
     render_prompt,
 )
 
-DEFAULT_OUTPUT_ROOT = Path("runs") / "optimized"
 _MAX_ERROR_CHARS = 3000
 _MAX_HISTORY_ITEMS = 6
 
@@ -87,12 +83,6 @@ class OptimizationResult:
         if self.initial_ms and self.best_ms and self.best_ms > 0:
             return self.initial_ms / self.best_ms
         return 1.0
-
-
-def make_run_dir(task_name: str, root: Path = DEFAULT_OUTPUT_ROOT) -> Path:
-    """Build a timestamped per-run archive directory `<root>/<task>_<timestamp>`."""
-    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-    return (root / f"{task_name}_{ts}").resolve()
 
 
 def _save_code(path: Path, code: str) -> None:
@@ -528,137 +518,3 @@ def optimize_kernel(
         best_profile=best_profile,
         output_dir=run_dir,
     )
-
-
-def _configure_utf8_stdio() -> None:
-    for stream in (sys.stdout, sys.stderr):
-        reconfigure = getattr(stream, "reconfigure", None)
-        if callable(reconfigure):
-            reconfigure(encoding="utf-8", errors="replace")
-
-
-def _print_status(msg: str) -> None:
-    ts = datetime.now().strftime("%H:%M:%S")
-    print(f"[{ts}] {msg}", flush=True)
-
-
-def format_round(rec: OptRoundRecord) -> str:
-    """Format one optimization round into a concise one-line status string."""
-    hyp = f" | {rec.hypothesis}" if rec.hypothesis else ""
-    if rec.accepted and rec.after_ms is not None:
-        gain = (rec.before_ms - rec.after_ms) / rec.before_ms * 100.0
-        return (
-            f"[round {rec.round_idx}] ACCEPTED "
-            f"{rec.before_ms:.3f} -> {rec.after_ms:.3f} ms (+{gain:.1f}%){hyp}"
-        )
-    if rec.eval_result.passed and rec.after_ms is not None:
-        return (
-            f"[round {rec.round_idx}] REJECTED "
-            f"{rec.before_ms:.3f} -> {rec.after_ms:.3f} ms{hyp}"
-        )
-    return f"[round {rec.round_idx}] FAILED {_short_error(rec.eval_result)}{hyp}"
-
-
-def _print_round(rec: OptRoundRecord) -> None:
-    print(format_round(rec), flush=True)
-
-
-def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
-        description="Optimize an existing Triton ModelNew with NCU Roofline feedback."
-    )
-    parser.add_argument(
-        "--task", type=Path, required=True, help="Path to KernelBench task file"
-    )
-    parser.add_argument(
-        "--kernel",
-        type=Path,
-        required=True,
-        help="Path to verified initial Triton ModelNew file",
-    )
-    parser.add_argument(
-        "--max-rounds",
-        type=int,
-        default=5,
-        help="Maximum optimization rounds (default: 5)",
-    )
-    parser.add_argument(
-        "--patience",
-        type=int,
-        default=3,
-        help="Stop after this many consecutive rounds without improvement (default: 3)",
-    )
-    parser.add_argument(
-        "--min-improvement-pct",
-        type=float,
-        default=1.0,
-        help="Minimum speedup percentage required to accept a candidate (default: 1.0)",
-    )
-    parser.add_argument("--warmup", type=int, default=10, help="Benchmark warmup runs")
-    parser.add_argument("--repeat", type=int, default=50, help="Benchmark timed runs")
-    parser.add_argument(
-        "--out",
-        nargs="?",
-        const=DEFAULT_OUTPUT_ROOT,
-        default=None,
-        type=Path,
-        help=(
-            "Archive round_*.py, round_*_ncu.csv, and best.py into "
-            "<dir>/<task>_<timestamp>/ (pass bare `--out` to use runs/optimized/)"
-        ),
-    )
-    return parser.parse_args(argv)
-
-
-def _main(argv: Sequence[str] | None = None) -> int:
-    _configure_utf8_stdio()
-    ns = _parse_args(argv)
-    if not ns.task.is_file():
-        print(f"Task file not found: {ns.task}", file=sys.stderr)
-        return 1
-    if not ns.kernel.is_file():
-        print(f"Kernel file not found: {ns.kernel}", file=sys.stderr)
-        return 1
-
-    llm = LlmClient(LlmConfig.from_env())
-    gpu = probe_gpu_profile()
-    initial_code = ns.kernel.read_text(encoding="utf-8")
-    print(f"GPU: {gpu.name} ({gpu.sm_arch}) | Model: {llm.config.model}", flush=True)
-
-    cfg = OptimizationConfig(
-        max_rounds=ns.max_rounds,
-        patience=ns.patience,
-        min_improvement_pct=ns.min_improvement_pct,
-    )
-    eval_cfg = EvalConfig(warmup=ns.warmup, repeat=ns.repeat)
-    run_dir = make_run_dir(ns.task.stem, ns.out) if ns.out is not None else None
-    result = optimize_kernel(
-        task_path=ns.task,
-        initial_code=initial_code,
-        llm=llm,
-        gpu_profile=gpu,
-        config=cfg,
-        eval_config=eval_cfg,
-        output_dir=run_dir,
-        on_round=_print_round,
-        on_status=_print_status,
-    )
-    print(f"LLM usage: {llm.total_usage}", flush=True)
-
-    if result.output_dir is not None:
-        print(f"Saved optimization archive: {result.output_dir}", flush=True)
-
-    if not result.ok:
-        print(f"Optimization aborted: {result.stop_reason}", file=sys.stderr)
-        return 1
-
-    print(
-        f"Done ({result.stop_reason}) | initial={result.initial_ms:.3f} ms -> "
-        f"best={result.best_ms:.3f} ms ({result.speedup:.2f}x)",
-        flush=True,
-    )
-    return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(_main())

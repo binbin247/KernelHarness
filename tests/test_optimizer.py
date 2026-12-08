@@ -297,19 +297,17 @@ def test_patience_convergence_reuses_profile_and_feeds_reflexion(
         assert stage in joined_status
 
 
-def test_micro_repair_recovers_candidate_and_cli_archives_only_with_out(
+def test_micro_repair_recovers_candidate_and_archives_only_with_output_dir(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     task_file = tmp_path / "task.py"
     task_file.write_text(SAMPLE_TASK, encoding="utf-8")
-    init_file = tmp_path / "init.py"
-    init_file.write_text(INIT_CODE, encoding="utf-8")
-    out_root = tmp_path / "opt_runs"
+    out_dir = tmp_path / "opt_run"
 
     broken_code = INIT_CODE.replace("_init_kernel", "_broken_opt")
     fixed_code = INIT_CODE.replace("_init_kernel", "_fixed_opt")
 
-    def make_llm(_cfg: object) -> FakeLlm:
+    def make_llm() -> FakeLlm:
         return FakeLlm(
             [
                 f"HYPOTHESIS: Vectorize load\n```python\n{broken_code}\n```",
@@ -317,9 +315,6 @@ def test_micro_repair_recovers_candidate_and_cli_archives_only_with_out(
             ]
         )
 
-    monkeypatch.setattr(optimizer.LlmConfig, "from_env", lambda: object())
-    monkeypatch.setattr(optimizer, "LlmClient", make_llm)
-    monkeypatch.setattr(optimizer, "probe_gpu_profile", _fake_gpu)
     # Simulate NCU unavailable -> skips diagnose LLM call gracefully
     monkeypatch.setattr(
         optimizer,
@@ -330,9 +325,9 @@ def test_micro_repair_recovers_candidate_and_cli_archives_only_with_out(
     def make_eval_seq() -> object:
         seq = iter(
             [
-                # Initial eval inside optimize_kernel (since initial_ms=None in CLI)
+                # Initial eval inside optimize_kernel when initial_ms is omitted
                 EvaluationResult(passed=True, stage="passed", median_ms=2.5),
-                # Round 1 initial candidate fails compile -> triggers 1 micro-repair
+                # Round 1 initial candidate fails runtime -> triggers 1 micro-repair
                 EvaluationResult(passed=False, stage="runtime", error="NameError"),
                 # Repaired candidate passes faster -> accepted
                 EvaluationResult(passed=True, stage="passed", median_ms=1.8),
@@ -340,40 +335,32 @@ def test_micro_repair_recovers_candidate_and_cli_archives_only_with_out(
         )
         return lambda **_kw: next(seq)
 
-    # Without --out: no directory created
+    # Without output_dir: no directory created
     monkeypatch.setattr(optimizer, "evaluate_kernel", make_eval_seq())
-    rc = optimizer._main(
-        [
-            "--task",
-            str(task_file),
-            "--kernel",
-            str(init_file),
-            "--max-rounds",
-            "1",
-        ]
+    res_no_dir = optimize_kernel(
+        task_path=task_file,
+        initial_code=INIT_CODE,
+        llm=make_llm(),  # type: ignore[arg-type]
+        gpu_profile=_fake_gpu(),
+        config=OptimizationConfig(max_rounds=1),
     )
-    assert rc == 0 and not out_root.exists()
+    assert res_no_dir.ok and res_no_dir.best_ms == pytest.approx(1.8)
+    assert not out_dir.exists()
 
-    # With --out <root>: creates initial.py, round_01.py, best.py
+    # With output_dir: creates initial.py, round_01.py, best.py
     monkeypatch.setattr(optimizer, "evaluate_kernel", make_eval_seq())
-    rc = optimizer._main(
-        [
-            "--task",
-            str(task_file),
-            "--kernel",
-            str(init_file),
-            "--max-rounds",
-            "1",
-            "--out",
-            str(out_root),
-        ]
+    res_dir = optimize_kernel(
+        task_path=task_file,
+        initial_code=INIT_CODE,
+        llm=make_llm(),  # type: ignore[arg-type]
+        gpu_profile=_fake_gpu(),
+        config=OptimizationConfig(max_rounds=1),
+        output_dir=out_dir,
     )
-    assert rc == 0
-    run_dirs = list(out_root.glob("task_*"))
-    assert len(run_dirs) == 1
-    assert (run_dirs[0] / "initial.py").is_file()
-    assert "_fixed_opt" in (run_dirs[0] / "round_01.py").read_text(encoding="utf-8")
-    assert "_fixed_opt" in (run_dirs[0] / "best.py").read_text(encoding="utf-8")
+    assert res_dir.ok and res_dir.best_ms == pytest.approx(1.8)
+    assert (out_dir / "initial.py").is_file()
+    assert "_fixed_opt" in (out_dir / "round_01.py").read_text(encoding="utf-8")
+    assert "_fixed_opt" in (out_dir / "best.py").read_text(encoding="utf-8")
 
 
 def test_initial_eval_failure_and_invalid_config(
