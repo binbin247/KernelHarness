@@ -12,10 +12,11 @@ Analyze the GPU hardware specifications, Roofline/NCU profiling metrics, and cur
 {{ kernel_code }}
 ```
 
-### Bottleneck Categories
+### Bottleneck Categories & Diagnostic Checks
 - `memory`: Memory bandwidth or redundant DRAM traffic is the primary limiter.
 - `compute`: SM / Tensor Core compute throughput is the primary limiter.
 - `underutilized`: Neither compute nor memory is saturated (both SOL < 60%), indicating occupancy, grid size, register/SMEM limit, coalescing, or stall issues.
+- **Redundant Traffic & Register Spilling**: Even when Memory SOL appears high, compare observed `DRAM Read` / `DRAM Write (MiB)` against the theoretical minimum tensor bytes (inputs read once + outputs written once) to flag multi-kernel intermediate traffic, two-pass redundant global reads, or register spilling (`Regs/Thread` pressure / extra L1-L2-DRAM traffic).
 
 ### Output Format
 Respond ONLY with a valid JSON object matching this exact schema (ground every claim in the provided metrics and GPU limits):
