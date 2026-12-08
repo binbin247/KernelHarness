@@ -23,6 +23,8 @@ Treat core parts and paths of the code much more carefully than others. Changes 
 - `nano_kernel_agent/evaluation/evaluator_worker.py`: Standalone GPU subprocess worker for multi-seed correctness checks and L2-flushed CUDA timing.
 - `nano_kernel_agent/synthesizer.py`: Phase 1 single-stream PyTorch-to-Triton synthesis and iterative repair loop (`synthesize_kernel`, `SynthesisConfig`, `SynthesisResult`).
 - `nano_kernel_agent/optimizer.py`: Phase 2 NCU-guided Roofline optimization loop with patience convergence, single-kernel Roofline safety fuse, micro-repair, and Reflexion (`optimize_kernel`, `OptimizationConfig`, `OptimizationResult`).
+- `nano_kernel_agent/agent.py`: End-to-end pipeline orchestrator chaining Baseline, Phase 1 synthesis, Phase 2 optimization, and `trace.json` / `best_kernel.py` archiving (`run_agent`, `AgentConfig`, `AgentResult`).
+- `nano_kernel_agent/cli.py`: Unified CLI entrypoint (`python -m nano_kernel_agent`) with UTF-8 stdio handling, live phase logging, default `runs/<task>_<timestamp>/` archiving, and Rich summary table.
 
 ### Bug Fixes
 

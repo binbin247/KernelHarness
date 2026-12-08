@@ -103,7 +103,8 @@ nano_kernel_agent/
 │   ├── synthesizer.py          # Phase 1：从 PyTorch Model 合成 Triton ModelNew + 最多 5 轮报错自动修复
 │   ├── optimizer.py            # Phase 2：NCU 硬件引导 Diagnose → Optimize → Evaluate → Reflexion 迭代优化
 │   ├── agent.py                # 全流程总编排（Baseline → synthesizer → optimizer → 实验落盘与汇总）
-│   └── cli.py                  # 命令行入口（含 UTF-8 stdout reconfigure）+ 基线对比表 + runs/ 落盘
+│   ├── cli.py                  # 统一命令行入口（UTF-8 stdio、Rich 汇总表、默认 runs/<task>_<ts>/ 归档）
+│   └── __main__.py             # 支持 `python -m nano_kernel_agent --task ...` 直接执行
 ├── tasks/                      # 标准 KernelBench 格式自包含任务
 │   ├── add_rmsnorm.py          # Memory-bound: Residual Add + RMSNorm (BF16)
 │   ├── matmul_gemm.py          # Compute-bound: Square GEMM (KernelBench L1 #1, BF16)

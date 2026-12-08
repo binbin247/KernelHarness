@@ -1,0 +1,295 @@
+"""Offline unit tests for nano_kernel_agent.agent and nano_kernel_agent.cli."""
+
+from __future__ import annotations
+
+import io
+import json
+from pathlib import Path
+
+import pytest
+from rich.console import Console
+
+from nano_kernel_agent import agent, cli
+from nano_kernel_agent.agent import AgentConfig, run_agent
+from nano_kernel_agent.evaluation import BaselineResult, EvaluationResult
+from nano_kernel_agent.gpu_specs import GpuProfile, build_gpu_profile
+from nano_kernel_agent.llm import LlmUsage
+from nano_kernel_agent.optimizer import (
+    OptimizationConfig,
+    OptimizationResult,
+    OptRoundRecord,
+)
+from nano_kernel_agent.profiling import KernelProfile, ProfileResult
+from nano_kernel_agent.prompts import BottleneckDiagnosis, Reflexion
+from nano_kernel_agent.synthesizer import (
+    AttemptRecord,
+    SynthesisConfig,
+    SynthesisResult,
+)
+
+INIT_CODE = "# phase 1 triton kernel\nclass ModelNew:\n    pass\n"
+OPT_CODE = "# phase 2 optimized kernel\nclass ModelNew:\n    pass\n"
+
+
+def _fake_gpu() -> GpuProfile:
+    return build_gpu_profile(
+        name="NVIDIA L40S",
+        major=8,
+        minor=9,
+        sm_count=142,
+        total_memory_bytes=48 * 1024**3,
+        l2_cache_bytes=96 * 1024**2,
+        max_threads_per_sm=1536,
+        shared_mem_per_block_bytes=99 * 1024,
+        shared_mem_per_sm_bytes=100 * 1024,
+        regs_per_sm=65536,
+    )
+
+
+class FakeLlm:
+    def __init__(self) -> None:
+        self.total_usage = LlmUsage(500, 1200, 1700)
+        self.config = type("Cfg", (), {"model": "fake-model"})()
+
+
+def _fake_opt_result(best_ms: float = 2.0) -> OptimizationResult:
+    kp = KernelProfile(
+        kernel_name="_fused_kernel",
+        grid_size="(1024, 1, 1)",
+        block_size="(256, 1, 1)",
+        kernel_count=1,
+        compute_sol_pct=10.0,
+        memory_sol_pct=93.0,
+        efficiency_pct=93.0,
+        bottleneck="memory",
+        at_roofline=True,
+        uses_tensor_cores=False,
+        metrics={},
+    )
+    prof_res = ProfileResult(profile=kp)
+    r1 = OptRoundRecord(
+        round_idx=1,
+        hypothesis="Use evict_first streaming loads",
+        before_ms=2.5,
+        after_ms=best_ms,
+        accepted=True,
+        code=OPT_CODE,
+        eval_result=EvaluationResult(passed=True, stage="passed", median_ms=best_ms),
+        profile_result=prof_res,
+        diagnosis=BottleneckDiagnosis(
+            category="memory",
+            summary="DRAM traffic bound",
+            root_cause="Extra cache evictions",
+            recommended_fixes=("Use evict_first",),
+        ),
+        reflexion=Reflexion(
+            was_effective=True,
+            diagnosis_summary="Worked well",
+            lessons=("Streaming hint helps",),
+            avoid_patterns=(),
+            try_patterns=(),
+        ),
+    )
+    return OptimizationResult(
+        initial_ms=2.5,
+        best_ms=best_ms,
+        best_code=OPT_CODE,
+        stop_reason="at_roofline",
+        rounds=(r1,),
+        best_profile=prof_res,
+    )
+
+
+def test_run_agent_full_pipeline_writes_best_kernel_and_trace_json(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    task_file = tmp_path / "add_rmsnorm.py"
+    task_file.write_text("pass\n", encoding="utf-8")
+    run_dir = tmp_path / "exp_run"
+
+    monkeypatch.setattr(
+        agent,
+        "benchmark_baselines",
+        lambda **_kw: BaselineResult(eager_ms=16.0, compile_ms=2.4),
+    )
+
+    captured_opt: dict[str, object] = {}
+
+    def fake_synth(**kw: object) -> SynthesisResult:
+        assert kw["output_dir"] == (run_dir / "synthesis").resolve()
+        ev = EvaluationResult(
+            passed=True,
+            stage="passed",
+            max_abs_diff=0.01,
+            max_rel_diff=0.005,
+            median_ms=2.5,
+        )
+        return SynthesisResult(
+            passed=True,
+            code=INIT_CODE,
+            eval_result=ev,
+            attempts=(AttemptRecord(attempt=0, code=INIT_CODE, eval_result=ev),),
+        )
+
+    def fake_opt(**kw: object) -> OptimizationResult:
+        captured_opt.update(kw)
+        return _fake_opt_result(best_ms=2.0)
+
+    monkeypatch.setattr(agent, "synthesize_kernel", fake_synth)
+    monkeypatch.setattr(agent, "optimize_kernel", fake_opt)
+
+    res = run_agent(
+        task_path=task_file,
+        llm=FakeLlm(),  # type: ignore[arg-type]
+        gpu_profile=_fake_gpu(),
+        output_dir=run_dir,
+    )
+
+    assert res.ok
+    assert captured_opt["initial_ms"] == pytest.approx(2.5)
+    assert captured_opt["baseline_ms"] == pytest.approx(16.0)
+    assert captured_opt["output_dir"] == (run_dir / "optimization").resolve()
+    assert res.best_ms == pytest.approx(2.0)
+    assert res.speedup_vs_eager == pytest.approx(8.0)
+    assert res.speedup_vs_compile == pytest.approx(1.2)
+
+    assert (run_dir / "best_kernel.py").read_text(encoding="utf-8") == OPT_CODE
+    trace = json.loads((run_dir / "trace.json").read_text(encoding="utf-8"))
+    assert trace["task_name"] == "add_rmsnorm"
+    assert trace["summary"]["ok"] is True
+    assert trace["summary"]["speedup_vs_eager"] == pytest.approx(8.0)
+    assert trace["optimization"]["stop_reason"] == "at_roofline"
+    assert trace["synthesis"]["passed"] is True
+
+
+def test_run_agent_init_kernel_max_rounds_zero_and_phase1_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    task_file = tmp_path / "task.py"
+    task_file.write_text("pass\n", encoding="utf-8")
+    init_file = tmp_path / "seed.py"
+    init_file.write_text(INIT_CODE, encoding="utf-8")
+
+    monkeypatch.setattr(
+        agent,
+        "benchmark_baselines",
+        lambda **_kw: BaselineResult(eager_ms=10.0, compile_ms=None),
+    )
+
+    # 1. --init-kernel skips Phase 1 and feeds Phase 2 directly
+    def forbid_synth(**_kw: object) -> SynthesisResult:
+        raise AssertionError("synthesize_kernel must not be called with init_kernel")
+
+    monkeypatch.setattr(agent, "synthesize_kernel", forbid_synth)
+    monkeypatch.setattr(
+        agent, "optimize_kernel", lambda **_kw: _fake_opt_result(best_ms=2.0)
+    )
+    res_init = run_agent(
+        task_path=task_file,
+        llm=FakeLlm(),  # type: ignore[arg-type]
+        gpu_profile=_fake_gpu(),
+        init_kernel_path=init_file,
+    )
+    assert res_init.ok and res_init.synthesis is None
+    assert res_init.speedup_vs_compile is None
+
+    # 2. --max-rounds 0 skips Phase 2
+    def forbid_opt(**_kw: object) -> OptimizationResult:
+        raise AssertionError("optimize_kernel must not be called when max_rounds=0")
+
+    monkeypatch.setattr(agent, "optimize_kernel", forbid_opt)
+    monkeypatch.setattr(
+        agent,
+        "evaluate_kernel",
+        lambda **_kw: EvaluationResult(passed=True, stage="passed", median_ms=3.0),
+    )
+    res_no_opt = run_agent(
+        task_path=task_file,
+        llm=FakeLlm(),  # type: ignore[arg-type]
+        gpu_profile=_fake_gpu(),
+        init_kernel_path=init_file,
+        config=AgentConfig(optimization=OptimizationConfig(max_rounds=0)),
+    )
+    assert res_no_opt.ok and res_no_opt.optimization is None
+    assert res_no_opt.best_ms == pytest.approx(3.0)
+
+    # 3. Phase 1 failure skips Phase 2 and writes trace.json only
+    fail_dir = tmp_path / "failed_run"
+    fail_ev = EvaluationResult(passed=False, stage="ast", error="bad code")
+    monkeypatch.setattr(
+        agent,
+        "synthesize_kernel",
+        lambda **_kw: SynthesisResult(
+            passed=False,
+            code="",
+            eval_result=fail_ev,
+            attempts=(AttemptRecord(0, "", fail_ev),),
+        ),
+    )
+    res_fail = run_agent(
+        task_path=task_file,
+        llm=FakeLlm(),  # type: ignore[arg-type]
+        gpu_profile=_fake_gpu(),
+        config=AgentConfig(synthesis=SynthesisConfig(max_repair_rounds=1)),
+        output_dir=fail_dir,
+    )
+    assert not res_fail.ok and res_fail.optimization is None
+    assert (fail_dir / "trace.json").is_file()
+    assert not (fail_dir / "best_kernel.py").exists()
+
+
+def test_cli_main_auto_saves_respects_no_save_and_renders_summary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    task_file = tmp_path / "add_rmsnorm.py"
+    task_file.write_text("pass\n", encoding="utf-8")
+    out_root = tmp_path / "runs_root"
+
+    monkeypatch.setattr(cli.LlmConfig, "from_env", lambda: object())
+    monkeypatch.setattr(cli, "LlmClient", lambda _cfg: FakeLlm())
+    monkeypatch.setattr(cli, "probe_gpu_profile", _fake_gpu)
+    monkeypatch.setattr(
+        agent,
+        "benchmark_baselines",
+        lambda **_kw: BaselineResult(eager_ms=16.0, compile_ms=None),
+    )
+    ev = EvaluationResult(passed=True, stage="passed", median_ms=2.5)
+    monkeypatch.setattr(
+        agent,
+        "synthesize_kernel",
+        lambda **_kw: SynthesisResult(
+            passed=True,
+            code=INIT_CODE,
+            eval_result=ev,
+            attempts=(AttemptRecord(0, INIT_CODE, ev),),
+        ),
+    )
+    monkeypatch.setattr(
+        agent, "optimize_kernel", lambda **_kw: _fake_opt_result(best_ms=2.0)
+    )
+
+    # Default (with --out redirected to tmp_path): auto-saves archive
+    rc = cli.main(["--task", str(task_file), "--out", str(out_root)])
+    assert rc == 0
+    dirs = list(out_root.glob("add_rmsnorm_*"))
+    assert len(dirs) == 1
+    assert (dirs[0] / "best_kernel.py").is_file()
+    assert (dirs[0] / "trace.json").is_file()
+
+    # --no-save writes nothing
+    nosave_root = tmp_path / "nosave_root"
+    rc_ns = cli.main(["--task", str(task_file), "--out", str(nosave_root), "--no-save"])
+    assert rc_ns == 0 and not nosave_root.exists()
+
+    # Rich summary renders cleanly even when torch.compile is None
+    buf = io.StringIO()
+    res = run_agent(
+        task_path=task_file,
+        llm=FakeLlm(),  # type: ignore[arg-type]
+        gpu_profile=_fake_gpu(),
+    )
+    cli.render_summary(res, console=Console(file=buf, force_terminal=False, width=100))
+    rendered = buf.getvalue()
+    assert "PyTorch Eager" in rendered
+    assert "Triton (Phase 2 Best)" in rendered
+    assert "8.00x" in rendered
