@@ -128,9 +128,10 @@ LLM 生成的候选 Triton 文件对应遵循 KernelBench 的 `ModelNew` 契约�
    - 允许 `ModelNew.__init__` 声明 `nn.Parameter` 或权重容器子模块以对齐 `state_dict()`，严禁在 `forward()` 及辅助函数中调用 `self.<submodule>(...)`、`nn.*`、`F.*`、`torch.ops.*`、PyTorch 计算算子 / `@`；
    - 禁止 `inspect`、`_getframe`、`globals`、`locals`、`__import__`、`getattr`、`eval`/`exec`、`subprocess`、`ctypes`、`tasks`；
    - 禁止在候选代码中调用 `torch.cuda.Event`、`Stream`/`stream`、`synchronize` 等计时/同步篡改原语。
-2. **Gate 2 — 多 Seed 精度校验**（`evaluator_worker.py`）：
+2. **Gate 2 — 多 Seed + 自动扰动 Multi-Shape 精度校验**（`evaluator_worker.py`）：
    - 同步 `load_state_dict(ref.state_dict(), strict=True)`，覆盖 3 组随机种子（默认 `seeds=(0, 1, 2)`）的 `get_inputs()`；
-   - 校验输出个数、类型、shape、device、dtype、无 `NaN`/`Inf` 与 `torch.allclose`（未显式指定时按 dtype 自动容差：`BF16/FP16` 为 `2e-2`，`FP32/FP64` 为 `1e-4`）。
+   - 校验输出个数、类型、shape、device、dtype、无 `NaN`/`Inf` 与 `torch.allclose`（未显式指定时按 dtype 自动容差：`BF16/FP16` 为 `2e-2`，`FP32/FP64` 为 `1e-4`）；
+   - 自动扫描任务顶层独立整数尺寸全局变量（`>= 16`），以 AST 重写为 `g // 4 + 3`（贪心丢弃参考模型不接受的变量）追加 1 组非 2 次幂小尺寸用例，拦截硬编码 shape 或缺失边界 mask。
 3. **Gate 3 — 动态刷 L2 + CUDA Event 精准测速**：
    - 动态读取 `torch.cuda.get_device_properties(0).L2_cache_size`，分配 `max(int(l2 * 3), 32 MiB)` 缓冲；
    - Warmup（默认 10 次，走完 JIT 与 `@triton.autotune`），再测 `repeat`（默认 50 次）：每次 `_flush_l2_cache()` 后用 `torch.cuda.Event` 计时取中位数 `median_ms`；
@@ -138,7 +139,7 @@ LLM 生成的候选 Triton 文件对应遵循 KernelBench 的 `ModelNew` 契约�
 
 ### 3. `profiling/`：NCU Profiler + 18 指标 Schema + Roofline 三分类
 - **二进制探测**：优先 `shutil.which("ncu")`，自动回退 `/usr/local/cuda/bin/ncu` 及 `/usr/local/cuda*/bin/ncu`；不可用时优雅降级不阻断主流程。
-- **NVTX 精准圈选**：`profiler_worker.py` 先 warmup → 刷 L2 → `nvtx.range_push("nano_target")` → 执行 1 次 `forward()` → `range_pop()`；通过 `--csv --page=raw --print-units base --nvtx --nvtx-include "nano_target/" --log-file=...` 采集，支持 `save_csv` 控制是否持久化 CSV。
+- **NVTX 精准圈选**：`profiler_worker.py` 先 warmup → 刷 L2 → `nvtx.range_push("nano_target")` → 执行 1 次 `forward()` → `range_pop()`；通过 `--csv --page=raw --print-units base --nvtx --nvtx-include "nano_target/" --log-file=...` 采集；传入 `csv_path` 时持久化 CSV，否则写入临时目录自动清理。
 - **单源 18 个 `MetricSpec` 指标（`metric_schema.py`）**：
   - **Core（4）**：`COMPUTE_SOL`、`MEMORY_SOL`、`TENSOR_CORE`、`SM_CYCLES`；
   - **Memory & Cache（6）**：DRAM SOL、DRAM Read (MiB)、DRAM Write (MiB)、L1 Hit、L2 Hit、Global Load Coalescing；
@@ -151,13 +152,13 @@ LLM 生成的候选 Triton 文件对应遵循 KernelBench 的 `ModelNew` 契约�
 
 ### 4. `synthesizer.py`、`optimizer.py`、`agent.py` & `llm.py`：双阶段闭环与落盘
 - **`llm.py`**：OpenAI-compatible 流式客户端（`stream=True` + `stream_options={"include_usage": True}`，支持中途断连指数退避重试，`LlmConfig.reasoning_effort` 默认 `"high"`）。
-- **Phase 1（`synthesizer.py`）**：单流「合成 → 评测 → 修复」闭环（默认 `max_repair_rounds=5`），支持独立 CLI 与 `--out` 显式归档（`attempt_NN.py` + `best.py`）。
+- **Phase 1（`synthesizer.py`）**：单流「合成 → 评测 → 修复」闭环（默认 `max_repair_rounds=5`），与 Phase 2 / Baseline 共享 `EvalConfig`，统一由 `python -m nano_kernel_agent` 调度（只跑 Phase 1 可传 `--max-rounds 0`）。
 - **Phase 2（`optimizer.py`）**：NCU 硬件引导迭代优化（默认 `max_rounds=5`、`patience=3`、`min_improvement_pct=1.0`、`max_repair_per_round=1`）：
   - 择优只看 `evaluator` 实测刷 L2 `median_ms`，不限制 `kernel_count`；
   - Roofline 早停保险丝必须同时满足 `at_roofline`、`kernel_count == 1` 且已完成至少 1 轮优化；
   - 缓存未变最优核的 NCU 画像与诊断，失败/回滚轮触发 `reflexion` 沉淀避坑模式，全阶段输出带时间戳 `flush=True` 实时日志。
 - **端到端编排与入口（`agent.py` + `cli.py` + `__main__.py`）**：
-  - 串联 Baseline → Phase 1（或 `--init-kernel`）→ Phase 2，默认自动归档到 `runs/<task>_<timestamp>/`（含 `synthesis/`、`optimization/`、`best_kernel.py`、`trace.json`，支持 `--out` 指定根目录与 `--no-save` 完全不写盘），结束打印 Rich 加速比对照表。
+  - 串联 Baseline → Phase 1（或 `--init-kernel`）→ Phase 2，默认自动归档到 `runs/<task>_<timestamp>/`（含 `run.log`、`synthesis/`、`optimization/`、`best_kernel.py`、`trace.json`，支持 `--out`、`--run-dir` 与 `--no-save`），结束打印 Rich 加速比对照表。
 
 ---
 

@@ -21,7 +21,6 @@ from nano_kernel_agent.profiling.profiler import (
     ProfileResult,
     classify_bottleneck,
     extract_triton_kernel_names,
-    next_round_csv_path,
     parse_ncu_raw_csv,
     profile_kernel,
 )
@@ -178,32 +177,13 @@ def test_profile_kernel_graceful_fallbacks(
     assert killed == [888]
 
 
-def test_next_round_csv_path_increments_without_colliding(tmp_path: Path) -> None:
-    p1 = next_round_csv_path("add_rmsnorm", output_dir=tmp_path)
-    assert p1.name == "add_rmsnorm_round_001.csv"
-    p1.write_text("dummy", encoding="utf-8")
-
-    # Simulate a gap (round 001 deleted, round 003 exists) -> next must be 004
-    (tmp_path / "add_rmsnorm_round_003.csv").write_text("dummy", encoding="utf-8")
-    p1.unlink()
-    p_next = next_round_csv_path("add_rmsnorm", output_dir=tmp_path)
-    assert p_next.name == "add_rmsnorm_round_004.csv"
-
-
-def test_profile_kernel_save_csv_false_writes_no_persistent_csv(
+def test_profile_kernel_without_csv_path_writes_no_persistent_csv(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     task_file = tmp_path / "dummy_task.py"
     task_file.write_text("pass\n", encoding="utf-8")
 
     monkeypatch.setattr(profiler, "find_ncu_binary", lambda _=None: "/fake/ncu")
-
-    def forbid_next_round(*_a: object, **_kw: object) -> Path:
-        raise AssertionError(
-            "next_round_csv_path must not be called when save_csv=False"
-        )
-
-    monkeypatch.setattr(profiler, "next_round_csv_path", forbid_next_round)
 
     def fake_popen(cmd: list[str], **_kw: object) -> object:
         log_arg = next(a for a in cmd if a.startswith("--log-file="))
@@ -225,7 +205,7 @@ def test_profile_kernel_save_csv_false_writes_no_persistent_csv(
         return DoneProc()
 
     monkeypatch.setattr(subprocess, "Popen", fake_popen)
-    res = profile_kernel(task_path=task_file, save_csv=False)
+    res = profile_kernel(task_path=task_file)
     assert res.ok and res.csv_path is None
     assert res.profile is not None and res.profile.kernel_name == "my_kernel"
 

@@ -128,12 +128,6 @@ def configure_utf8_stdio() -> None:
             reconfigure(encoding="utf-8", errors="replace")
 
 
-def _short_error(stage: str, error: str, max_chars: int = 180) -> str:
-    lines = [ln.strip() for ln in error.splitlines() if ln.strip()]
-    tail = lines[-1] if lines else "unknown error"
-    return f"[{stage}] {tail[:max_chars]}"
-
-
 def format_attempt(rec: AttemptRecord) -> str:
     """Format one synthesis/repair attempt into a concise one-line status string."""
     res = rec.eval_result
@@ -141,7 +135,7 @@ def format_attempt(rec: AttemptRecord) -> str:
     if res.passed:
         ms_s = f"{res.median_ms:.3f} ms" if res.median_ms is not None else "n/a"
         return f"[{kind}] PASSED | median={ms_s}"
-    return f"[{kind}] FAILED {_short_error(res.stage, res.error)}"
+    return f"[{kind}] FAILED {res.summary()}"
 
 
 def format_round(rec: OptRoundRecord) -> str:
@@ -158,8 +152,7 @@ def format_round(rec: OptRoundRecord) -> str:
             f"[round {rec.round_idx}] REJECTED "
             f"{rec.before_ms:.3f} -> {rec.after_ms:.3f} ms{hyp}"
         )
-    err = _short_error(rec.eval_result.stage, rec.eval_result.error)
-    return f"[round {rec.round_idx}] FAILED {err}{hyp}"
+    return f"[round {rec.round_idx}] FAILED {rec.eval_result.summary()}{hyp}"
 
 
 def _print_status(msg: str) -> None:

@@ -392,7 +392,7 @@ def test_initial_eval_failure_and_invalid_config(
         OptimizationConfig(patience=0)
 
 
-def test_optimizer_passes_save_csv_flag_and_clears_stale_best_profile(
+def test_optimizer_omits_csv_path_without_output_dir_and_clears_stale_best_profile(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     task_file = tmp_path / "task.py"
@@ -427,7 +427,7 @@ def test_optimizer_passes_save_csv_flag_and_clears_stale_best_profile(
         config=OptimizationConfig(max_rounds=1),
         output_dir=None,
     )
-    assert prof_kwargs[0]["save_csv"] is False
+    assert "save_csv" not in prof_kwargs[0]
     assert prof_kwargs[0]["csv_path"] is None
     assert res.rounds[0].accepted
     assert res.rounds[0].profile_result is not None

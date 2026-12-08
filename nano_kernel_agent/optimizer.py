@@ -22,7 +22,6 @@ from nano_kernel_agent.prompts import (
     render_prompt,
 )
 
-_MAX_ERROR_CHARS = 3000
 _MAX_HISTORY_ITEMS = 6
 
 
@@ -85,23 +84,6 @@ class OptimizationResult:
         return 1.0
 
 
-def _save_code(path: Path, code: str) -> None:
-    path.write_text(code.rstrip() + "\n", encoding="utf-8")
-
-
-def _truncate_error(res: EvaluationResult) -> str:
-    err = res.error.strip()
-    if len(err) > _MAX_ERROR_CHARS:
-        err = f"...[truncated]\n{err[-_MAX_ERROR_CHARS:]}"
-    return f"[{res.stage}] {err}"
-
-
-def _short_error(res: EvaluationResult) -> str:
-    lines = [ln.strip() for ln in res.error.splitlines() if ln.strip()]
-    tail = lines[-1] if lines else "unknown error"
-    return f"[{res.stage}] {tail[:180]}"
-
-
 def _should_stop_at_roofline(
     profile_res: ProfileResult | None,
     completed_rounds: int,
@@ -131,7 +113,7 @@ def _format_attempt_history(rounds: Sequence[OptRoundRecord]) -> str:
                 "no significant speedup)"
             )
         else:
-            status = f"FAILED ({_short_error(rec.eval_result)})"
+            status = f"FAILED ({rec.eval_result.summary()})"
         lines.append(f"- Round {rec.round_idx}: {hyp} => {status}")
     return "\n".join(lines)
 
@@ -216,7 +198,7 @@ def _evaluate_with_repair(
                 "gpu_prompt": gpu_prompt,
                 "ref_source": ref_source,
                 "failed_code": code,
-                "error_feedback": _truncate_error(eval_res),
+                "error_feedback": eval_res.feedback(),
                 "prior_errors": [],
             },
         )
@@ -252,7 +234,6 @@ def _profile_best(
         warmup=cfg.profile_warmup,
         timeout_s=cfg.profile_timeout_s,
         csv_path=csv_path,
-        save_csv=run_dir is not None,
     )
     if prof.ok and prof.profile is not None:
         kp = prof.profile
@@ -331,7 +312,9 @@ def _propose_and_evaluate(
     )
 
     if run_dir is not None and cand_code:
-        _save_code(run_dir / f"round_{round_idx:02d}.py", cand_code)
+        (run_dir / f"round_{round_idx:02d}.py").write_text(
+            f"{cand_code.rstrip()}\n", encoding="utf-8"
+        )
     return (hypothesis, cand_code, eval_res)
 
 
@@ -365,7 +348,9 @@ def optimize_kernel(
     if output_dir is not None:
         run_dir = Path(output_dir).resolve()
         run_dir.mkdir(parents=True, exist_ok=True)
-        _save_code(run_dir / "initial.py", initial_code)
+        (run_dir / "initial.py").write_text(
+            f"{initial_code.rstrip()}\n", encoding="utf-8"
+        )
 
     def emit(msg: str) -> None:
         if on_status is not None:
@@ -392,7 +377,7 @@ def optimize_kernel(
     best_ms = initial_ms
     ref_baseline_ms = baseline_ms if baseline_ms is not None else initial_ms
     if run_dir is not None:
-        _save_code(run_dir / "best.py", best_code)
+        (run_dir / "best.py").write_text(f"{best_code.rstrip()}\n", encoding="utf-8")
 
     best_profile: ProfileResult | None = None
     best_diagnosis: BottleneckDiagnosis | None = None
@@ -471,11 +456,13 @@ def optimize_kernel(
             best_diagnosis = None
             need_reprofile, stale_rounds = True, 0
             if run_dir is not None:
-                _save_code(run_dir / "best.py", best_code)
+                (run_dir / "best.py").write_text(
+                    f"{best_code.rstrip()}\n", encoding="utf-8"
+                )
         else:
             stale_rounds += 1
             if eval_res.stage != "llm":
-                err_text = "" if eval_res.passed else _truncate_error(eval_res)
+                err_text = "" if eval_res.passed else eval_res.feedback()
                 emit(f"[round {round_idx}] reflecting on round with LLM...")
                 reflexion = _reflect_on_round(
                     llm=llm,

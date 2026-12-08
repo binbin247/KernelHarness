@@ -183,7 +183,7 @@ def test_synthesize_repairs_across_rounds_and_archives_attempts_and_best(
     assert "_v1_kernel" in repair2_prompt
     assert "[runtime]" in repair2_prompt and "ValueError: bad stride" in repair2_prompt
     assert "Recent Prior Failures" in repair2_prompt
-    assert "attempt 0 [ast]: Forbidden F.relu" in repair2_prompt
+    assert "attempt 0 [ast] Forbidden F.relu" in repair2_prompt
 
 
 def test_synthesize_handles_extract_failure_llm_error_and_failed_archive(

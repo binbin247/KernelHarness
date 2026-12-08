@@ -161,7 +161,7 @@ def _as_output_tuple(out: object) -> tuple[object, ...]:
     return (out,)
 
 
-def _flush_l2_cache() -> None:
+def flush_l2_cache() -> None:
     import torch
 
     l2_bytes = torch.cuda.get_device_properties(0).L2_cache_size
@@ -190,7 +190,7 @@ def _benchmark_cuda(
     ]
     with torch.no_grad():
         for start_ev, end_ev in events:
-            _flush_l2_cache()
+            flush_l2_cache()
             start_ev.record()
             _ = fn(*inputs)
             end_ev.record()

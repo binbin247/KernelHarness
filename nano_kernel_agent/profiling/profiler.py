@@ -4,21 +4,19 @@ from __future__ import annotations
 
 import argparse
 import ast
-import contextlib
 import csv
 import io
 import math
 import os
-import re
 import shutil
-import signal
-import subprocess
 import sys
 import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+from nano_kernel_agent.evaluation.ast_checker import find_triton_kernels
+from nano_kernel_agent.evaluation.evaluator import run_isolated
 from nano_kernel_agent.profiling.metric_schema import (
     COMPUTE_SOL,
     MEMORY_SOL,
@@ -33,8 +31,6 @@ from nano_kernel_agent.profiling.metric_schema import (
 )
 from nano_kernel_agent.profiling.profiler_worker import NVTX_RANGE_NAME
 
-DEFAULT_CSV_DIR = Path("runs") / "ncu"
-_ROUND_RE = re.compile(r"_round_(\d+)\.csv$")
 _PERM_MARKERS = ("ERR_NVGPUCTRPERM", "profiling permissions", "requires root")
 
 
@@ -142,21 +138,9 @@ def _parse_float(raw: str | None) -> float | None:
 def extract_triton_kernel_names(code: str) -> tuple[str, ...]:
     """Return function names decorated with `@triton.jit` in candidate source."""
     try:
-        tree = ast.parse(code)
+        return find_triton_kernels(ast.parse(code))
     except SyntaxError:
         return ()
-    names: list[str] = []
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.FunctionDef):
-            continue
-        for dec in node.decorator_list:
-            target = dec.func if isinstance(dec, ast.Call) else dec
-            if (isinstance(target, ast.Name) and target.id == "jit") or (
-                isinstance(target, ast.Attribute) and target.attr == "jit"
-            ):
-                names.append(node.name)
-                break
-    return tuple(names)
 
 
 def classify_bottleneck(
@@ -237,16 +221,6 @@ def parse_ncu_raw_csv(
     )
 
 
-def next_round_csv_path(task_name: str, output_dir: Path = DEFAULT_CSV_DIR) -> Path:
-    """Return the next non-colliding per-round CSV path under `output_dir`."""
-    output_dir.mkdir(parents=True, exist_ok=True)
-    max_round = 0
-    for path in output_dir.glob(f"{task_name}_round_*.csv"):
-        if match := _ROUND_RE.search(path.name):
-            max_round = max(max_round, int(match.group(1)))
-    return (output_dir / f"{task_name}_round_{max_round + 1:03d}.csv").resolve()
-
-
 def find_ncu_binary(explicit: str | None = None) -> str | None:
     """Locate the Nsight Compute CLI binary."""
     if explicit:
@@ -266,27 +240,14 @@ def _run_ncu_command(
     cmd: list[str], env: dict[str, str], timeout_s: float
 ) -> str | None:
     """Run an NCU command in its own process group; return an error message or None."""
-    proc = subprocess.Popen(
-        cmd,
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        start_new_session=True,
-    )
-    try:
-        stdout, stderr = proc.communicate(timeout=timeout_s)
-    except subprocess.TimeoutExpired:
-        with contextlib.suppress(ProcessLookupError):
-            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-        proc.communicate()
+    rc, stdout, stderr = run_isolated(cmd, env=env, timeout_s=timeout_s)
+    if rc is None:
         return f"NCU timed out after {timeout_s:.0f}s"
-
-    if proc.returncode != 0:
+    if rc != 0:
         raw_err = (stderr or stdout).strip()
         if any(m.lower() in raw_err.lower() for m in _PERM_MARKERS):
             return f"NCU permission denied (ERR_NVGPUCTRPERM): {raw_err[:300]}"
-        return f"NCU failed (rc={proc.returncode}): {raw_err[:400]}"
+        return f"NCU failed (rc={rc}): {raw_err[:400]}"
     return None
 
 
@@ -299,7 +260,6 @@ def profile_kernel(
     timeout_s: float = 120.0,
     ncu_bin: str | None = None,
     csv_path: str | Path | None = None,
-    save_csv: bool = True,
 ) -> ProfileResult:
     """Profile a reference or candidate Triton `ModelNew` kernel with NCU."""
     if (resolved_ncu := find_ncu_binary(ncu_bin)) is None:
@@ -311,8 +271,6 @@ def profile_kernel(
     if csv_path is not None:
         saved_csv = Path(csv_path).resolve()
         saved_csv.parent.mkdir(parents=True, exist_ok=True)
-    elif save_csv:
-        saved_csv = next_round_csv_path(task_file.stem)
 
     with tempfile.TemporaryDirectory(prefix="nano_ncu_") as tmp:
         tmp_dir = Path(tmp)
@@ -388,7 +346,7 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--csv-path",
         type=Path,
         default=None,
-        help="Output NCU CSV path (default: runs/ncu/<task>_round_NNN.csv)",
+        help="Optional output NCU CSV path (omit to use a temporary file)",
     )
     return parser.parse_args(argv)
 

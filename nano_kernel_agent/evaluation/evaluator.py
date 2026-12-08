@@ -10,7 +10,7 @@ import signal
 import subprocess
 import sys
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -40,6 +40,19 @@ class EvaluationResult:
     max_rel_diff: float | None = None
     median_ms: float | None = None
 
+    def feedback(self, max_chars: int = 3000) -> str:
+        """Format full error feedback (tail-truncated) for LLM repair/reflexion."""
+        err = self.error.strip()
+        if len(err) > max_chars:
+            err = f"...[truncated]\n{err[-max_chars:]}"
+        return f"[{self.stage}] {err}"
+
+    def summary(self, max_chars: int = 180) -> str:
+        """Format a single-line error summary for status logs and history."""
+        lines = [ln.strip() for ln in self.error.splitlines() if ln.strip()]
+        tail = lines[-1] if lines else "unknown error"
+        return f"[{self.stage}] {tail[:max_chars]}"
+
 
 @dataclass(frozen=True, slots=True)
 class BaselineResult:
@@ -59,6 +72,31 @@ def _opt_float(value: object) -> float | None:
     if isinstance(value, (int, float)) and not isinstance(value, bool):
         return float(value)
     return None
+
+
+def run_isolated(
+    cmd: Sequence[str],
+    *,
+    env: Mapping[str, str],
+    timeout_s: float,
+) -> tuple[int | None, str, str]:
+    """Run cmd in a new session; return (rc, stdout, stderr) or rc=None on timeout."""
+    proc = subprocess.Popen(
+        cmd,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        proc.communicate()
+        return (None, "", "")
+    return (proc.returncode, stdout, stderr)
 
 
 def _run_worker(
@@ -85,20 +123,8 @@ def _run_worker(
         "--result-json",
         str(result_path),
     ]
-    proc = subprocess.Popen(
-        cmd,
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        start_new_session=True,
-    )
-    try:
-        stdout, stderr = proc.communicate(timeout=timeout_s)
-    except subprocess.TimeoutExpired:
-        with contextlib.suppress(ProcessLookupError):
-            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-        proc.communicate()
+    rc, stdout, stderr = run_isolated(cmd, env=env, timeout_s=timeout_s)
+    if rc is None:
         return (
             None,
             "timeout",
@@ -117,7 +143,7 @@ def _run_worker(
     return (
         None,
         "runtime",
-        f"Evaluation worker crashed (rc={proc.returncode}): {raw_err[-600:]}",
+        f"Evaluation worker crashed (rc={rc}): {raw_err[-600:]}",
     )
 
 

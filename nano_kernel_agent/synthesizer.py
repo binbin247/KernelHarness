@@ -20,7 +20,6 @@ from nano_kernel_agent.prompts import (
     render_prompt,
 )
 
-_MAX_ERROR_CHARS = 3000
 _MAX_PRIOR_ERRORS = 4
 
 
@@ -60,23 +59,6 @@ def _extract_task_description(source: str) -> str:
         return (ast.get_docstring(ast.parse(source)) or "").strip()
     except SyntaxError:
         return ""
-
-
-def _format_error_feedback(res: EvaluationResult) -> str:
-    err = res.error.strip()
-    if len(err) > _MAX_ERROR_CHARS:
-        err = f"...[truncated]\n{err[-_MAX_ERROR_CHARS:]}"
-    return f"[{res.stage}] {err}"
-
-
-def _summarize_error(attempt: int, res: EvaluationResult) -> str:
-    lines = [ln.strip() for ln in res.error.splitlines() if ln.strip()]
-    tail = lines[-1] if lines else "unknown error"
-    return f"attempt {attempt} [{res.stage}]: {tail[:200]}"
-
-
-def _save_code(path: Path, code: str) -> None:
-    path.write_text(code.rstrip() + "\n", encoding="utf-8")
 
 
 def synthesize_kernel(
@@ -161,12 +143,14 @@ def synthesize_kernel(
                 on_attempt(rec)
             if last_summary:
                 prior_errors.append(last_summary)
-            last_error_feedback = _format_error_feedback(eval_res)
-            last_summary = _summarize_error(attempt, eval_res)
+            last_error_feedback = eval_res.feedback()
+            last_summary = f"attempt {attempt} {eval_res.summary(200)}"
             continue
 
         if run_dir is not None:
-            _save_code(run_dir / f"attempt_{attempt:02d}.py", code)
+            (run_dir / f"attempt_{attempt:02d}.py").write_text(
+                f"{code.rstrip()}\n", encoding="utf-8"
+            )
 
         eval_res = evaluate_kernel(
             task_path=task_file,
@@ -180,7 +164,7 @@ def synthesize_kernel(
 
         if eval_res.passed:
             if run_dir is not None:
-                _save_code(run_dir / "best.py", code)
+                (run_dir / "best.py").write_text(f"{code.rstrip()}\n", encoding="utf-8")
             return SynthesisResult(
                 passed=True,
                 code=code,
@@ -192,8 +176,8 @@ def synthesize_kernel(
         if last_summary:
             prior_errors.append(last_summary)
         last_code = code
-        last_error_feedback = _format_error_feedback(eval_res)
-        last_summary = _summarize_error(attempt, eval_res)
+        last_error_feedback = eval_res.feedback()
+        last_summary = f"attempt {attempt} {eval_res.summary(200)}"
 
     return SynthesisResult(
         passed=False,

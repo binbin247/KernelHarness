@@ -112,13 +112,14 @@ def _is_triton_jit_decorator(dec: ast.expr) -> bool:
     )
 
 
-def _find_triton_kernels(tree: ast.Module) -> set[str]:
-    return {
+def find_triton_kernels(tree: ast.Module) -> tuple[str, ...]:
+    """Return names of `@triton.jit`-decorated functions in AST traversal order."""
+    return tuple(
         node.name
         for node in ast.walk(tree)
         if isinstance(node, ast.FunctionDef)
         and any(_is_triton_jit_decorator(dec) for dec in node.decorator_list)
-    }
+    )
 
 
 def _find_model_new(tree: ast.Module) -> ast.ClassDef | None:
@@ -332,7 +333,7 @@ def check_triton_code(code: str) -> str | None:
     except SyntaxError as exc:
         return f"SyntaxError at line {exc.lineno}: {exc.msg}"
 
-    kernel_names = _find_triton_kernels(tree)
+    kernel_names = set(find_triton_kernels(tree))
     if not kernel_names:
         return "Candidate must define at least one `@triton.jit` kernel"
 
