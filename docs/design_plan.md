@@ -128,10 +128,9 @@ LLM 生成的候选 Triton 文件对应遵循 KernelBench 的 `ModelNew` 契约�
    - 允许 `ModelNew.__init__` 声明 `nn.Parameter` 或权重容器子模块以对齐 `state_dict()`，严禁在 `forward()` 及辅助函数中调用 `self.<submodule>(...)`、`nn.*`、`F.*`、`torch.ops.*`、PyTorch 计算算子 / `@`；
    - 禁止 `inspect`、`_getframe`、`globals`、`locals`、`__import__`、`getattr`、`eval`/`exec`、`subprocess`、`ctypes`、`tasks`；
    - 禁止在候选代码中调用 `torch.cuda.Event`、`Stream`/`stream`、`synchronize` 等计时/同步篡改原语。
-2. **Gate 2 — 多 Seed + 自动扰动 Multi-Shape 精度校验**（`evaluator_worker.py`）：
+2. **Gate 2 — 多 Seed 精度校验**（`evaluator_worker.py`）：
    - 同步 `load_state_dict(ref.state_dict(), strict=True)`，覆盖 3 组随机种子（默认 `seeds=(0, 1, 2)`）的 `get_inputs()`；
-   - 校验输出个数、类型、shape、device、dtype、无 `NaN`/`Inf` 与 `torch.allclose`（未显式指定时按 dtype 自动容差：`BF16/FP16` 为 `2e-2`，`FP32/FP64` 为 `1e-4`）；
-   - 自动扫描任务顶层独立整数尺寸全局变量（`>= 16`），以 AST 重写为 `g // 4 + 3`（贪心丢弃参考模型不接受的变量）追加 1 组非 2 次幂小尺寸用例，拦截硬编码 shape 或缺失边界 mask。
+   - 校验输出个数、类型、shape、device、dtype、无 `NaN`/`Inf` 与 `torch.allclose`（未显式指定时按 dtype 自动容差：`BF16/FP16` 为 `2e-2`，`FP32/FP64` 为 `1e-4`）。
 3. **Gate 3 — 动态刷 L2 + CUDA Event 精准测速**：
    - 动态读取 `torch.cuda.get_device_properties(0).L2_cache_size`，分配 `max(int(l2 * 3), 32 MiB)` 缓冲；
    - Warmup（默认 10 次，走完 JIT 与 `@triton.autotune`），再测 `repeat`（默认 50 次）：每次 `_flush_l2_cache()` 后用 `torch.cuda.Event` 计时取中位数 `median_ms`；

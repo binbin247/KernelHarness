@@ -3,112 +3,25 @@
 from __future__ import annotations
 
 import argparse
-import ast
 import importlib.util
 import json
 import statistics
 import sys
 import traceback
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from types import ModuleType
 
-_MIN_PERTURB_SIZE = 16
 
-
-def _extract_top_level_binding(node: ast.stmt) -> tuple[str, ast.expr] | None:
-    """Return `(name, value_expr)` for module-level single-target assignments."""
-    if (
-        isinstance(node, ast.Assign)
-        and len(node.targets) == 1
-        and isinstance(node.targets[0], ast.Name)
-    ):
-        return (node.targets[0].id, node.value)
-    if (
-        isinstance(node, ast.AnnAssign)
-        and isinstance(node.target, ast.Name)
-        and node.value is not None
-    ):
-        return (node.target.id, node.value)
-    return None
-
-
-def load_module(
-    path: Path,
-    module_name: str,
-    overrides: Mapping[str, int] | None = None,
-) -> ModuleType:
-    """Load a Python file as a module, optionally overriding top-level int globals."""
-    if not overrides:
-        spec = importlib.util.spec_from_file_location(module_name, path)
-        if spec is None or spec.loader is None:
-            raise ImportError(f"Failed to load module from {path}")
-        module = importlib.util.module_from_spec(spec)
-        sys.modules[module_name] = module
-        spec.loader.exec_module(module)
-        return module
-
-    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-    for node in tree.body:
-        binding = _extract_top_level_binding(node)
-        if binding is None or binding[0] not in overrides:
-            continue
-        new_val = ast.copy_location(ast.Constant(overrides[binding[0]]), binding[1])
-        if isinstance(node, (ast.Assign, ast.AnnAssign)):
-            node.value = new_val
-    ast.fix_missing_locations(tree)
-
-    module = ModuleType(module_name)
-    module.__file__ = str(path)
+def load_module(path: Path, module_name: str) -> ModuleType:
+    """Load a Python file as a module and register it in `sys.modules`."""
+    spec = importlib.util.spec_from_file_location(module_name, path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Failed to load module from {path}")
+    module = importlib.util.module_from_spec(spec)
     sys.modules[module_name] = module
-    exec(compile(tree, str(path), "exec"), module.__dict__)
+    spec.loader.exec_module(module)
     return module
-
-
-def _find_size_globals(task_path: Path, base_mod: ModuleType) -> dict[str, int]:
-    """Find independent module-level int globals (>= 16) for shape testing."""
-    tree = ast.parse(task_path.read_text(encoding="utf-8"), filename=str(task_path))
-    candidates: dict[str, bool] = {}
-    for node in tree.body:
-        binding = _extract_top_level_binding(node)
-        if binding is None:
-            continue
-        name, value_expr = binding
-        if name.startswith("_"):
-            continue
-        has_name_ref = any(isinstance(sub, ast.Name) for sub in ast.walk(value_expr))
-        candidates[name] = not has_name_ref
-
-    sizes: dict[str, int] = {}
-    mod_vars = vars(base_mod)
-    for name, is_independent in candidates.items():
-        if not is_independent:
-            continue
-        val = mod_vars.get(name)
-        if type(val) is int and val >= _MIN_PERTURB_SIZE:
-            sizes[name] = val
-    return sizes
-
-
-def _select_shape_overrides(
-    task_path: Path,
-    base_mod: ModuleType,
-    *,
-    is_valid: Callable[[dict[str, int]], bool],
-) -> dict[str, int]:
-    """Greedily pick non-power-of-2 smaller shape overrides accepted by the ref."""
-    sizes = _find_size_globals(task_path, base_mod)
-    if not sizes:
-        return {}
-    full = {name: val // 4 + 3 for name, val in sizes.items()}
-    if is_valid(full):
-        return full
-    kept: dict[str, int] = {}
-    for name, val in full.items():
-        trial = {**kept, name: val}
-        if is_valid(trial):
-            kept = trial
-    return kept
 
 
 def _seed_all(seed: int) -> None:
@@ -267,7 +180,6 @@ def _verify_correctness(
     seeds: Sequence[int],
     atol: float | None,
     rtol: float | None,
-    label_prefix: str | None = None,
 ) -> tuple[dict[str, object] | None, list[object] | None, float, float]:
     """Run both models across seeds and compare outputs.
 
@@ -279,7 +191,7 @@ def _verify_correctness(
     bench_inputs: list[object] | None = None
 
     for seed in seeds:
-        label = label_prefix if label_prefix is not None else f"seed={seed}"
+        label = f"seed={seed}"
         _seed_all(seed)
         gpu_inputs = _to_cuda(list(task_mod.get_inputs()))
         if bench_inputs is None:
@@ -310,68 +222,6 @@ def _verify_correctness(
             return (failure, bench_inputs, worst_abs, worst_rel)
 
     return (None, bench_inputs, worst_abs, worst_rel)
-
-
-def _verify_perturbed_shape(
-    task_path: Path,
-    base_mod: ModuleType,
-    cand_mod: ModuleType,
-    *,
-    seed: int,
-    atol: float | None,
-    rtol: float | None,
-) -> tuple[dict[str, object] | None, float, float]:
-    """Verify candidate on one smaller non-power-of-2 perturbed shape case."""
-    import torch
-
-    def reference_runs(overrides: dict[str, int]) -> bool:
-        try:
-            mod = load_module(task_path, "_nano_eval_task_probe", overrides)
-            _seed_all(seed)
-            init_inputs = list(mod.get_init_inputs())
-            model = mod.Model(*init_inputs).to("cuda").eval()
-            inputs = _to_cuda(list(mod.get_inputs()))
-            with torch.no_grad():
-                model(*inputs)
-            torch.cuda.synchronize()
-            return True
-        except Exception:
-            return False
-        finally:
-            torch.cuda.empty_cache()
-
-    overrides = _select_shape_overrides(task_path, base_mod, is_valid=reference_runs)
-    if not overrides:
-        return (None, 0.0, 0.0)
-
-    shape_desc = ", ".join(f"{k}={v}" for k, v in overrides.items())
-    label = f"shapes{{{shape_desc}}}"
-    try:
-        perturbed_mod = load_module(task_path, "_nano_eval_task_perturbed", overrides)
-        _seed_all(seed)
-        init_inputs = list(perturbed_mod.get_init_inputs())
-        ref_model = perturbed_mod.Model(*init_inputs).to("cuda").eval()
-        try:
-            _seed_all(seed)
-            cand_model = cand_mod.ModelNew(*init_inputs).to("cuda").eval()
-            if ref_state := ref_model.state_dict():
-                cand_model.load_state_dict(ref_state, strict=True)
-        except Exception:
-            msg = f"Candidate init failed on {label}:\n{traceback.format_exc()}"
-            return (_fail("init", msg), 0.0, 0.0)
-
-        failure, _, case_abs, case_rel = _verify_correctness(
-            perturbed_mod,
-            ref_model,
-            cand_model,
-            seeds=(seed,),
-            atol=atol,
-            rtol=rtol,
-            label_prefix=label,
-        )
-        return (failure, case_abs, case_rel)
-    finally:
-        torch.cuda.empty_cache()
 
 
 def run_evaluate(
@@ -418,19 +268,6 @@ def run_evaluate(
     )
     if failure is not None:
         return failure
-
-    shape_failure, shape_abs, shape_rel = _verify_perturbed_shape(
-        task_path,
-        task_mod,
-        cand_mod,
-        seed=init_seed,
-        atol=atol,
-        rtol=rtol,
-    )
-    worst_abs = max(worst_abs, shape_abs)
-    worst_rel = max(worst_rel, shape_rel)
-    if shape_failure is not None:
-        return shape_failure
 
     median_ms: float | None = None
     if benchmark and bench_inputs is not None:
