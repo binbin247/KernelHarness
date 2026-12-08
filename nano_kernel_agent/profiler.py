@@ -300,6 +300,15 @@ def _import_module(path: Path, module_name: str) -> ModuleType:
     return module
 
 
+def _flush_l2_cache() -> None:
+    import torch
+
+    l2_bytes = torch.cuda.get_device_properties(0).L2_cache_size
+    flush_bytes = max(int(l2_bytes * 3), 32 * 1024 * 1024)
+    torch.empty(flush_bytes, dtype=torch.uint8, device="cuda").zero_()
+    torch.cuda.synchronize()
+
+
 def _run_worker(
     task_path: Path, warmup: int, candidate_path: Path | None = None
 ) -> None:
@@ -325,10 +334,7 @@ def _run_worker(
             _ = target(*inputs)
     torch.cuda.synchronize()
 
-    l2_bytes = torch.cuda.get_device_properties(0).L2_cache_size
-    flush_bytes = max(int(l2_bytes * 3), 32 * 1024 * 1024)
-    torch.empty(flush_bytes, dtype=torch.uint8, device="cuda").zero_()
-    torch.cuda.synchronize()
+    _flush_l2_cache()
 
     torch.cuda.nvtx.range_push(NVTX_RANGE_NAME)
     with torch.no_grad():
