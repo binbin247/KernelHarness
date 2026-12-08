@@ -12,6 +12,8 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from types import ModuleType
 
+_COMPARE_CHUNK_ELEMS = 16 * 1024 * 1024
+
 
 def load_module(path: Path, module_name: str) -> ModuleType:
     """Load a Python file as a module and register it in `sys.modules`."""
@@ -56,16 +58,18 @@ def _default_tolerances(dtype: object) -> tuple[float, float]:
     return (0.0, 0.0)
 
 
-def _to_cuda(items: Sequence[object]) -> list[object]:
+def _to_cuda(items: Sequence[object], *, clone_cuda: bool = False) -> list[object]:
     import torch
 
-    return [t.to("cuda") if torch.is_tensor(t) else t for t in items]
-
-
-def _clone_inputs(items: Sequence[object]) -> list[object]:
-    import torch
-
-    return [t.clone() if torch.is_tensor(t) else t for t in items]
+    out: list[object] = []
+    for item in items:
+        if not torch.is_tensor(item):
+            out.append(item)
+        elif item.is_cuda:
+            out.append(item.clone() if clone_cuda else item)
+        else:
+            out.append(item.to("cuda"))
+    return out
 
 
 def _as_output_tuple(out: object) -> tuple[object, ...]:
@@ -146,22 +150,40 @@ def _compare_outputs(
             if got != expected:
                 msg = f"{name} mismatch on {prefix}: expected {expected}, got {got}"
                 return (msg, worst_abs, worst_rel)
-        if torch.isfinite(ref_t).all() and not torch.isfinite(cand_t).all():
-            return (f"Non-finite (NaN/Inf) output on {prefix}", worst_abs, worst_rel)
-
         default_a, default_r = _default_tolerances(ref_t.dtype)
         tol_a = default_a if atol is None else atol
         tol_r = default_r if rtol is None else rtol
 
-        diff = (cand_t.float() - ref_t.float()).abs()
-        if diff.numel():
-            max_abs = float(diff.max().item())
-            max_rel = float((diff / (ref_t.float().abs() + 1e-8)).max().item())
-        else:
-            max_abs, max_rel = 0.0, 0.0
-        worst_abs, worst_rel = max(worst_abs, max_abs), max(worst_rel, max_rel)
+        max_abs, max_rel = 0.0, 0.0
+        ref_all_finite = True
+        cand_all_finite = True
+        all_close = True
+        numel = ref_t.numel()
+        if numel:
+            ref_flat = ref_t.reshape(-1)
+            cand_flat = cand_t.reshape(-1)
+            for start in range(0, numel, _COMPARE_CHUNK_ELEMS):
+                end = min(start + _COMPARE_CHUNK_ELEMS, numel)
+                r_chunk = ref_flat[start:end]
+                c_chunk = cand_flat[start:end]
+                if ref_all_finite and not bool(torch.isfinite(r_chunk).all()):
+                    ref_all_finite = False
+                if cand_all_finite and not bool(torch.isfinite(c_chunk).all()):
+                    cand_all_finite = False
+                if all_close and not bool(
+                    torch.allclose(c_chunk, r_chunk, atol=tol_a, rtol=tol_r)
+                ):
+                    all_close = False
+                diff = (c_chunk.float() - r_chunk.float()).abs_()
+                max_abs = max(max_abs, float(diff.max().item()))
+                denom = r_chunk.float().abs().add_(1e-8)
+                max_rel = max(max_rel, float(diff.div_(denom).max().item()))
 
-        if not torch.allclose(cand_t, ref_t, atol=tol_a, rtol=tol_r):
+        if ref_all_finite and not cand_all_finite:
+            return (f"Non-finite (NaN/Inf) output on {prefix}", worst_abs, worst_rel)
+
+        worst_abs, worst_rel = max(worst_abs, max_abs), max(worst_rel, max_rel)
+        if not all_close:
             msg = (
                 f"Value mismatch on {prefix}: "
                 f"max_abs_diff={max_abs:.6g}, max_rel_diff={max_rel:.6g} "
@@ -180,48 +202,52 @@ def _verify_correctness(
     seeds: Sequence[int],
     atol: float | None,
     rtol: float | None,
-) -> tuple[dict[str, object] | None, list[object] | None, float, float]:
-    """Run both models across seeds and compare outputs.
+) -> tuple[dict[str, object] | None, float, float]:
+    """Run both models across seeds, releasing inputs/outputs promptly to cap VRAM.
 
-    Returns `(failure_payload, bench_inputs, max_abs_diff, max_rel_diff)`.
+    Returns `(failure_payload, max_abs_diff, max_rel_diff)`.
     """
     import torch
 
     worst_abs, worst_rel = 0.0, 0.0
-    bench_inputs: list[object] | None = None
 
     for seed in seeds:
         label = f"seed={seed}"
         _seed_all(seed)
-        gpu_inputs = _to_cuda(list(task_mod.get_inputs()))
-        if bench_inputs is None:
-            bench_inputs = _clone_inputs(gpu_inputs)
-        cand_inputs = _clone_inputs(gpu_inputs)
+        raw_inputs = list(task_mod.get_inputs())
+        ref_inputs = _to_cuda(raw_inputs, clone_cuda=True)
 
         with torch.no_grad():
-            ref_out = ref_model(*gpu_inputs)
+            ref_out = ref_model(*ref_inputs)
         torch.cuda.synchronize()
+        del ref_inputs
 
+        cand_inputs = _to_cuda(raw_inputs)
+        del raw_inputs
         try:
             with torch.no_grad():
                 cand_out = cand_model(*cand_inputs)
             torch.cuda.synchronize()
         except Exception:
             err_msg = f"Candidate failed on {label}:\n{traceback.format_exc()}"
-            return (_fail("runtime", err_msg), bench_inputs, worst_abs, worst_rel)
+            return (_fail("runtime", err_msg), worst_abs, worst_rel)
+        finally:
+            del cand_inputs
 
         err, case_abs, case_rel = _compare_outputs(
             ref_out, cand_out, label=label, atol=atol, rtol=rtol
         )
+        del ref_out, cand_out
+        torch.cuda.empty_cache()
         worst_abs = max(worst_abs, case_abs)
         worst_rel = max(worst_rel, case_rel)
         if err is not None:
             failure = _fail(
                 "correctness", err, max_abs_diff=worst_abs, max_rel_diff=worst_rel
             )
-            return (failure, bench_inputs, worst_abs, worst_rel)
+            return (failure, worst_abs, worst_rel)
 
-    return (None, bench_inputs, worst_abs, worst_rel)
+    return (None, worst_abs, worst_rel)
 
 
 def run_evaluate(
@@ -258,7 +284,7 @@ def run_evaluate(
     except Exception:
         return _fail("init", traceback.format_exc())
 
-    failure, bench_inputs, worst_abs, worst_rel = _verify_correctness(
+    failure, worst_abs, worst_rel = _verify_correctness(
         task_mod,
         ref_model,
         cand_model,
@@ -266,12 +292,15 @@ def run_evaluate(
         atol=atol,
         rtol=rtol,
     )
+    del ref_model
     if failure is not None:
         return failure
 
     median_ms: float | None = None
-    if benchmark and bench_inputs is not None:
+    if benchmark:
         try:
+            _seed_all(init_seed)
+            bench_inputs = _to_cuda(list(task_mod.get_inputs()))
             median_ms = _benchmark_cuda(
                 cand_model, bench_inputs, warmup=warmup, repeat=repeat
             )

@@ -16,6 +16,7 @@ from nano_kernel_agent.evaluation import (
     benchmark_baselines,
     check_triton_code,
     evaluate_kernel,
+    evaluator_worker,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -358,6 +359,44 @@ def test_evaluate_kernel_short_circuits_and_handles_worker_failures(
     )
     base_res = benchmark_baselines(task_path=task_file)
     assert base_res == BaselineResult(eager_ms=4.2, compile_ms=1.6)
+
+
+def test_compare_outputs_chunked_preserves_inputs_and_detects_mismatches(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    torch = pytest.importorskip("torch")
+    monkeypatch.setattr(evaluator_worker, "_COMPARE_CHUNK_ELEMS", 4)
+
+    ref = torch.tensor([-2.0, -1.0, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0])
+    ref_orig = ref.clone()
+    cand = ref + 1e-5
+    cand_orig = cand.clone()
+
+    err, max_abs, max_rel = evaluator_worker._compare_outputs(
+        ref, cand, label="seed=0", atol=1e-4, rtol=1e-4
+    )
+    assert err is None
+    expected_abs = float((cand - ref).abs().max().item())
+    assert max_abs == pytest.approx(expected_abs)
+    assert max_rel > 0.0
+    assert torch.equal(ref, ref_orig) and torch.equal(cand, cand_orig)
+
+    # Value mismatch in a later chunk is caught
+    bad = ref.clone()
+    bad[-1] += 1.0
+    err_bad, bad_abs, _ = evaluator_worker._compare_outputs(
+        ref, bad, label="seed=0", atol=1e-4, rtol=1e-4
+    )
+    assert err_bad is not None and "Value mismatch" in err_bad
+    assert bad_abs == pytest.approx(1.0)
+
+    # Non-finite in a later chunk is caught
+    nan_cand = ref.clone()
+    nan_cand[-2] = float("nan")
+    err_nan, _, _ = evaluator_worker._compare_outputs(
+        ref, nan_cand, label="seed=0", atol=1e-4, rtol=1e-4
+    )
+    assert err_nan is not None and "Non-finite" in err_nan
 
 
 @pytest.mark.gpu
