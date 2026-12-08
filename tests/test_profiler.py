@@ -1,0 +1,160 @@
+"""Offline unit tests for nano_kernel_agent.profiler."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from nano_kernel_agent import profiler
+from nano_kernel_agent.profiler import (
+    COMPUTE_SOL_KEY,
+    CYCLES_KEY,
+    MEMORY_SOL_KEY,
+    TENSOR_CORE_KEY,
+    ProfileResult,
+    classify_bottleneck,
+    extract_triton_kernel_names,
+    parse_ncu_raw_csv,
+    profile_kernel,
+)
+
+
+def test_extract_triton_kernel_names() -> None:
+    code = """
+import triton
+import triton.language as tl
+
+@triton.autotune(configs=[], key=["N"])
+@triton.jit
+def _fused_rmsnorm(x_ptr):
+    pass
+
+@triton.jit(debug=False)
+def _helper_kernel(y_ptr):
+    pass
+
+def regular_fn(x):
+    return x
+"""
+    assert extract_triton_kernel_names(code) == ("_fused_rmsnorm", "_helper_kernel")
+    assert extract_triton_kernel_names("def broken(:\n") == ()
+
+
+def test_classify_bottleneck_and_roofline_edge_cases() -> None:
+    assert classify_bottleneck(12.0, 88.5) == "memory"
+    assert classify_bottleneck(86.6, 36.7) == "compute"
+    assert classify_bottleneck(42.0, 58.0) == "underutilized"
+
+    no_sol_csv = '"ID","Kernel Name"\n"",""\n"0","dummy_kernel"\n'
+    prof = parse_ncu_raw_csv(no_sol_csv)
+    assert prof.bottleneck == "unknown" and not prof.at_roofline
+
+    tc_csv = (
+        f'"ID","Kernel Name","{COMPUTE_SOL_KEY}",'
+        f'"{MEMORY_SOL_KEY}","{TENSOR_CORE_KEY}"\n'
+        '"","","%","%","%"\n'
+        '"0","gemm","92.5","35.0","86.0"\n'
+    )
+    tc_prof = parse_ncu_raw_csv(tc_csv)
+    assert tc_prof.bottleneck == "compute"
+    assert tc_prof.at_roofline and tc_prof.uses_tensor_cores
+
+
+def test_parse_ncu_raw_csv_handles_preamble_commas_units_and_filtering() -> None:
+    csv_text = "\n".join(
+        [
+            "==PROF== Connected to process 12345 (/usr/bin/python3.12)",
+            "==PROF== Disconnected from process 12345",
+            (
+                '"ID","Kernel Name","Block Size","Grid Size",'
+                f'"{COMPUTE_SOL_KEY}","{MEMORY_SOL_KEY}","{TENSOR_CORE_KEY}",'
+                f'"{CYCLES_KEY}","dram__bytes_read.sum","dram__bytes_write.sum",'
+                '"launch__shared_mem_per_block_allocated"'
+            ),
+            '"","","","","%","%","%","cycle","byte","byte","byte/block"',
+            (
+                '"0","void at::native::fill_kernel()","(128, 1, 1)","(64, 1, 1)",'
+                '"5.0","20.0","0","999,999","1,048,576","1,048,576","0"'
+            ),
+            (
+                '"1","_add_rmsnorm_kernel","(256, 1, 1)","(1024, 1, 1)",'
+                '"14.2","72.0","0","120,000","536,870,912","268,435,456","16,384"'
+            ),
+            (
+                '"2","_add_rmsnorm_kernel","(256, 1, 1)","(65536, 1, 1)",'
+                '"18.5","84.6","0","850,500.5","1,073,741,824","536,870,912","32,768"'
+            ),
+        ]
+    )
+
+    profile = parse_ncu_raw_csv(csv_text, target_kernels=("_add_rmsnorm_kernel",))
+    assert profile.kernel_name == "_add_rmsnorm_kernel"
+    assert profile.grid_size == "(65536, 1, 1)"
+    assert profile.kernel_count == 3
+    assert profile.bottleneck == "memory"
+    assert profile.memory_sol_pct == pytest.approx(84.6)
+    assert profile.metrics["launch__shared_mem_per_block_allocated"] == 32768.0
+
+    prompt = profile.to_prompt()
+    assert "1024.00 MiB" in prompt
+    assert "32.0 KB" in prompt
+    assert "kernels in forward=3" in prompt
+    assert prompt.count("Compute SOL=") == 1
+
+    with pytest.raises(ValueError, match="header"):
+        parse_ncu_raw_csv("==PROF== empty\n")
+
+    with pytest.raises(ValueError, match="no profiled kernel"):
+        parse_ncu_raw_csv('"ID","Kernel Name"\n"",""\n')
+
+
+def test_profile_kernel_graceful_fallbacks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    task_file = tmp_path / "dummy_task.py"
+    task_file.write_text("pass\n", encoding="utf-8")
+
+    monkeypatch.setattr(profiler, "find_ncu_binary", lambda _=None: None)
+    no_ncu = profile_kernel(task_path=task_file)
+    assert not no_ncu.ok
+    assert "not found" in no_ncu.to_prompt()
+
+    monkeypatch.setattr(profiler, "find_ncu_binary", lambda _=None: "/fake/ncu")
+    missing_task = profile_kernel(task_path=tmp_path / "missing.py")
+    assert not missing_task.ok and "Task file not found" in missing_task.error
+
+    class FakePermProc:
+        pid = 999
+        returncode = 1
+
+        def communicate(self, timeout: float | None = None) -> tuple[str, str]:
+            return ("", "==ERROR== ERR_NVGPUCTRPERM: insufficient permissions")
+
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: FakePermProc())
+    perm_res = profile_kernel(task_path=task_file)
+    assert not perm_res.ok and "ERR_NVGPUCTRPERM" in perm_res.error
+
+    killed: list[int] = []
+
+    class FakeTimeoutProc:
+        pid = 888
+        returncode = -9
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def communicate(self, timeout: float | None = None) -> tuple[str, str]:
+            self.calls += 1
+            if self.calls == 1:
+                raise subprocess.TimeoutExpired(cmd="ncu", timeout=timeout or 1.0)
+            return ("", "")
+
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: FakeTimeoutProc())
+    monkeypatch.setattr(os, "getpgid", lambda pid: pid)
+    monkeypatch.setattr(os, "killpg", lambda pgid, _sig: killed.append(pgid))
+    timeout_res = profile_kernel(task_path=task_file, timeout_s=5.0)
+    assert timeout_res == ProfileResult(error="NCU timed out after 5s")
+    assert killed == [888]
