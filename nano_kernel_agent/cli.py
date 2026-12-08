@@ -23,6 +23,7 @@ from nano_kernel_agent.agent import (
     make_run_dir,
     run_agent,
 )
+from nano_kernel_agent.evaluation import EvalConfig
 from nano_kernel_agent.gpu_specs import probe_gpu_profile
 from nano_kernel_agent.llm import LlmClient, LlmConfig
 from nano_kernel_agent.optimizer import (
@@ -309,24 +310,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
 
         cfg = AgentConfig(
-            synthesis=SynthesisConfig(
-                max_repair_rounds=ns.max_repairs,
-                eval_warmup=ns.warmup,
-                eval_repeat=ns.repeat,
-                atol=ns.atol,
-                rtol=ns.rtol,
-            ),
+            synthesis=SynthesisConfig(max_repair_rounds=ns.max_repairs),
             optimization=OptimizationConfig(
                 max_rounds=ns.max_rounds,
                 patience=ns.patience,
                 min_improvement_pct=ns.min_improvement_pct,
-                eval_warmup=ns.warmup,
-                eval_repeat=ns.repeat,
+            ),
+            eval=EvalConfig(
+                warmup=ns.warmup,
+                repeat=ns.repeat,
                 atol=ns.atol,
                 rtol=ns.rtol,
             ),
-            baseline_warmup=ns.warmup,
-            baseline_repeat=ns.repeat,
         )
 
         result = run_agent(

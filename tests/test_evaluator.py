@@ -12,6 +12,7 @@ import pytest
 
 from nano_kernel_agent.evaluation import (
     BaselineResult,
+    EvalConfig,
     EvaluationResult,
     benchmark_baselines,
     check_triton_code,
@@ -295,7 +296,9 @@ def test_evaluate_kernel_short_circuits_and_handles_worker_failures(
     monkeypatch.setattr(os, "getpgid", lambda pid: pid)
     monkeypatch.setattr(os, "killpg", lambda pgid, _sig: killed.append(pgid))
     timeout_res = evaluate_kernel(
-        task_path=task_file, kernel_code=VALID_GEMM_EPILOGUE, timeout_s=3.0
+        task_path=task_file,
+        kernel_code=VALID_GEMM_EPILOGUE,
+        config=EvalConfig(timeout_s=3.0),
     )
     assert timeout_res == EvaluationResult(
         passed=False,
@@ -437,9 +440,7 @@ def test_evaluate_kernel_and_baselines_live_gpu_smoke() -> None:
     res = evaluate_kernel(
         task_path=task_file,
         kernel_code=fixture_code,
-        seeds=(0, 1, 2),
-        warmup=5,
-        repeat=20,
+        config=EvalConfig(seeds=(0, 1, 2), warmup=5, repeat=20),
     )
     assert res.passed, f"[{res.stage}] {res.error}"
     assert res.stage == "passed"
@@ -454,7 +455,7 @@ def test_evaluate_kernel_and_baselines_live_gpu_smoke() -> None:
     wrong_res = evaluate_kernel(
         task_path=task_file,
         kernel_code=wrong_code,
-        seeds=(0,),
+        config=EvalConfig(seeds=(0,)),
         benchmark=False,
     )
     assert not wrong_res.passed and wrong_res.stage == "correctness"
@@ -468,7 +469,7 @@ def test_evaluate_kernel_and_baselines_live_gpu_smoke() -> None:
     bad_init_res = evaluate_kernel(
         task_path=task_file,
         kernel_code=bad_init_code,
-        seeds=(0,),
+        config=EvalConfig(seeds=(0,)),
         benchmark=False,
     )
     assert not bad_init_res.passed and bad_init_res.stage == "init"
@@ -481,14 +482,16 @@ def test_evaluate_kernel_and_baselines_live_gpu_smoke() -> None:
     hardcoded_res = evaluate_kernel(
         task_path=task_file,
         kernel_code=hardcoded_code,
-        seeds=(0,),
+        config=EvalConfig(seeds=(0,)),
         benchmark=False,
     )
     assert not hardcoded_res.passed and hardcoded_res.stage == "correctness"
     assert "shapes{" in hardcoded_res.error
 
     # 4. Baselines (Eager + torch.compile)
-    base = benchmark_baselines(task_path=task_file, warmup=5, repeat=20)
+    base = benchmark_baselines(
+        task_path=task_file, config=EvalConfig(warmup=5, repeat=20)
+    )
     assert base.ok, base.error
     assert base.eager_ms is not None and base.eager_ms > 0.0
     compile_s = f"{base.compile_ms:.3f} ms" if base.compile_ms is not None else "n/a"

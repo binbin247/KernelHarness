@@ -10,6 +10,7 @@ from pathlib import Path
 
 from nano_kernel_agent.evaluation import (
     BaselineResult,
+    EvalConfig,
     benchmark_baselines,
     evaluate_kernel,
 )
@@ -37,9 +38,7 @@ class AgentConfig:
 
     synthesis: SynthesisConfig = SynthesisConfig()
     optimization: OptimizationConfig = OptimizationConfig()
-    baseline_seed: int = 0
-    baseline_warmup: int = 10
-    baseline_repeat: int = 50
+    eval: EvalConfig = EvalConfig()
     baseline_timeout_s: float = 180.0
 
 
@@ -203,12 +202,7 @@ def _load_initial_kernel(
     ev = evaluate_kernel(
         task_path=task_file,
         kernel_code=initial_code,
-        seeds=cfg.synthesis.eval_seeds,
-        atol=cfg.synthesis.atol,
-        rtol=cfg.synthesis.rtol,
-        warmup=cfg.synthesis.eval_warmup,
-        repeat=cfg.synthesis.eval_repeat,
-        timeout_s=cfg.synthesis.eval_timeout_s,
+        config=cfg.eval,
     )
     return (initial_code, ev.median_ms if ev.passed else None)
 
@@ -252,9 +246,7 @@ def run_agent(
     emit("[baseline] measuring PyTorch Eager and torch.compile...")
     baseline = benchmark_baselines(
         task_path=task_file,
-        seed=cfg.baseline_seed,
-        warmup=cfg.baseline_warmup,
-        repeat=cfg.baseline_repeat,
+        config=cfg.eval,
         timeout_s=cfg.baseline_timeout_s,
     )
 
@@ -308,6 +300,7 @@ def run_agent(
             llm=llm,
             gpu_profile=profile,
             config=cfg.synthesis,
+            eval_config=cfg.eval,
             output_dir=run_dir / "synthesis" if run_dir is not None else None,
             on_attempt=on_synth_attempt,
         )
@@ -352,6 +345,7 @@ def run_agent(
         llm=llm,
         gpu_profile=profile,
         config=cfg.optimization,
+        eval_config=cfg.eval,
         output_dir=run_dir / "optimization" if run_dir is not None else None,
         on_round=on_round,
         on_status=on_status,

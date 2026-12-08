@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
-from nano_kernel_agent.evaluation import EvaluationResult, evaluate_kernel
+from nano_kernel_agent.evaluation import EvalConfig, EvaluationResult, evaluate_kernel
 from nano_kernel_agent.gpu_specs import GpuProfile, probe_gpu_profile
 from nano_kernel_agent.llm import LlmClient, LlmConfig
 from nano_kernel_agent.profiling import ProfileResult, profile_kernel
@@ -25,7 +25,6 @@ from nano_kernel_agent.prompts import (
     render_prompt,
 )
 
-DEFAULT_SEEDS: tuple[int, ...] = (0, 1, 2)
 DEFAULT_OUTPUT_ROOT = Path("runs") / "optimized"
 _MAX_ERROR_CHARS = 3000
 _MAX_HISTORY_ITEMS = 6
@@ -39,14 +38,8 @@ class OptimizationConfig:
     patience: int = 3
     min_improvement_pct: float = 1.0
     max_repair_per_round: int = 1
-    eval_seeds: tuple[int, ...] = DEFAULT_SEEDS
-    eval_warmup: int = 10
-    eval_repeat: int = 50
-    eval_timeout_s: float = 120.0
     profile_warmup: int = 3
     profile_timeout_s: float = 120.0
-    atol: float | None = None
-    rtol: float | None = None
 
     def __post_init__(self) -> None:
         if self.max_rounds < 0:
@@ -203,19 +196,6 @@ def _reflect_on_round(
     return parse_reflexion(resp.text)
 
 
-def _eval(task_file: Path, code: str, cfg: OptimizationConfig) -> EvaluationResult:
-    return evaluate_kernel(
-        task_path=task_file,
-        kernel_code=code,
-        seeds=cfg.eval_seeds,
-        atol=cfg.atol,
-        rtol=cfg.rtol,
-        warmup=cfg.eval_warmup,
-        repeat=cfg.eval_repeat,
-        timeout_s=cfg.eval_timeout_s,
-    )
-
-
 def _evaluate_with_repair(
     *,
     task_file: Path,
@@ -225,13 +205,14 @@ def _evaluate_with_repair(
     gpu_prompt: str,
     ref_source: str,
     cfg: OptimizationConfig,
+    eval_cfg: EvalConfig,
     round_idx: int,
     emit: Callable[[str], None],
 ) -> tuple[str, EvaluationResult]:
     """Evaluate candidate and allow up to `max_repair_per_round` quick repairs."""
     code = cand_code
     emit(f"[round {round_idx}] evaluating candidate on GPU...")
-    eval_res = _eval(task_file, code, cfg)
+    eval_res = evaluate_kernel(task_path=task_file, kernel_code=code, config=eval_cfg)
     for repair_idx in range(1, cfg.max_repair_per_round + 1):
         if eval_res.passed:
             break
@@ -255,7 +236,9 @@ def _evaluate_with_repair(
         except Exception:
             break
         emit(f"[round {round_idx}] evaluating repaired candidate on GPU...")
-        eval_res = _eval(task_file, code, cfg)
+        eval_res = evaluate_kernel(
+            task_path=task_file, kernel_code=code, config=eval_cfg
+        )
     return (code, eval_res)
 
 
@@ -307,6 +290,7 @@ def _propose_and_evaluate(
     reflexions: Sequence[Reflexion],
     llm: LlmClient,
     cfg: OptimizationConfig,
+    eval_cfg: EvalConfig,
     round_idx: int,
     run_dir: Path | None,
     emit: Callable[[str], None],
@@ -351,6 +335,7 @@ def _propose_and_evaluate(
         gpu_prompt=gpu_prompt,
         ref_source=ref_source,
         cfg=cfg,
+        eval_cfg=eval_cfg,
         round_idx=round_idx,
         emit=emit,
     )
@@ -369,6 +354,7 @@ def optimize_kernel(
     initial_ms: float | None = None,
     baseline_ms: float | None = None,
     config: OptimizationConfig | None = None,
+    eval_config: EvalConfig | None = None,
     output_dir: str | Path | None = None,
     on_round: Callable[[OptRoundRecord], None] | None = None,
     on_status: Callable[[str], None] | None = None,
@@ -379,6 +365,7 @@ def optimize_kernel(
         raise FileNotFoundError(f"Task file not found: {task_file}")
 
     cfg = config or OptimizationConfig()
+    eval_cfg = eval_config or EvalConfig()
     profile = gpu_profile or probe_gpu_profile()
     ref_source = task_file.read_text(encoding="utf-8")
     gpu_prompt = profile.to_prompt()
@@ -396,7 +383,9 @@ def optimize_kernel(
 
     if initial_ms is None:
         emit("[init] evaluating initial kernel...")
-        init_eval = _eval(task_file, initial_code, cfg)
+        init_eval = evaluate_kernel(
+            task_path=task_file, kernel_code=initial_code, config=eval_cfg
+        )
         if not init_eval.passed or init_eval.median_ms is None:
             return OptimizationResult(
                 initial_ms=None,
@@ -471,6 +460,7 @@ def optimize_kernel(
             reflexions=reflexions,
             llm=llm,
             cfg=cfg,
+            eval_cfg=eval_cfg,
             round_idx=round_idx,
             run_dir=run_dir,
             emit=emit,
@@ -639,9 +629,8 @@ def _main(argv: Sequence[str] | None = None) -> int:
         max_rounds=ns.max_rounds,
         patience=ns.patience,
         min_improvement_pct=ns.min_improvement_pct,
-        eval_warmup=ns.warmup,
-        eval_repeat=ns.repeat,
     )
+    eval_cfg = EvalConfig(warmup=ns.warmup, repeat=ns.repeat)
     run_dir = make_run_dir(ns.task.stem, ns.out) if ns.out is not None else None
     result = optimize_kernel(
         task_path=ns.task,
@@ -649,6 +638,7 @@ def _main(argv: Sequence[str] | None = None) -> int:
         llm=llm,
         gpu_profile=gpu,
         config=cfg,
+        eval_config=eval_cfg,
         output_dir=run_dir,
         on_round=_print_round,
         on_status=_print_status,

@@ -11,6 +11,7 @@ from datetime import datetime
 from pathlib import Path
 
 from nano_kernel_agent.evaluation import (
+    EvalConfig,
     EvaluationResult,
     evaluate_kernel,
 )
@@ -22,7 +23,6 @@ from nano_kernel_agent.prompts import (
     render_prompt,
 )
 
-DEFAULT_SEEDS: tuple[int, ...] = (0, 1, 2)
 DEFAULT_OUTPUT_ROOT = Path("runs") / "synthesized"
 _MAX_ERROR_CHARS = 3000
 _MAX_PRIOR_ERRORS = 4
@@ -33,12 +33,6 @@ class SynthesisConfig:
     """Configuration for Phase 1 Triton synthesis and repair."""
 
     max_repair_rounds: int = 5
-    eval_seeds: tuple[int, ...] = DEFAULT_SEEDS
-    eval_warmup: int = 10
-    eval_repeat: int = 50
-    eval_timeout_s: float = 120.0
-    atol: float | None = None
-    rtol: float | None = None
 
     def __post_init__(self) -> None:
         if self.max_repair_rounds < 0:
@@ -101,6 +95,7 @@ def synthesize_kernel(
     llm: LlmClient,
     gpu_profile: GpuProfile | None = None,
     config: SynthesisConfig | None = None,
+    eval_config: EvalConfig | None = None,
     output_dir: str | Path | None = None,
     on_attempt: Callable[[AttemptRecord], None] | None = None,
 ) -> SynthesisResult:
@@ -110,6 +105,7 @@ def synthesize_kernel(
         raise FileNotFoundError(f"Task file not found: {task_file}")
 
     cfg = config or SynthesisConfig()
+    eval_cfg = eval_config or EvalConfig()
     profile = gpu_profile or probe_gpu_profile()
     ref_source = task_file.read_text(encoding="utf-8")
     task_description = _extract_task_description(ref_source)
@@ -185,12 +181,7 @@ def synthesize_kernel(
         eval_res = evaluate_kernel(
             task_path=task_file,
             kernel_code=code,
-            seeds=cfg.eval_seeds,
-            atol=cfg.atol,
-            rtol=cfg.rtol,
-            warmup=cfg.eval_warmup,
-            repeat=cfg.eval_repeat,
-            timeout_s=cfg.eval_timeout_s,
+            config=eval_cfg,
         )
         rec = AttemptRecord(attempt=attempt, code=code, eval_result=eval_res)
         attempts.append(rec)
@@ -286,17 +277,15 @@ def _main(argv: Sequence[str] | None = None) -> int:
     gpu = probe_gpu_profile()
     print(f"GPU: {gpu.name} ({gpu.sm_arch}) | Model: {llm.config.model}", flush=True)
 
-    cfg = SynthesisConfig(
-        max_repair_rounds=ns.max_repairs,
-        eval_warmup=ns.warmup,
-        eval_repeat=ns.repeat,
-    )
+    cfg = SynthesisConfig(max_repair_rounds=ns.max_repairs)
+    eval_cfg = EvalConfig(warmup=ns.warmup, repeat=ns.repeat)
     run_dir = make_run_dir(ns.task.stem, ns.out) if ns.out is not None else None
     result = synthesize_kernel(
         task_path=ns.task,
         llm=llm,
         gpu_profile=gpu,
         config=cfg,
+        eval_config=eval_cfg,
         output_dir=run_dir,
         on_attempt=_print_attempt,
     )

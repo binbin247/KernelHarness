@@ -14,7 +14,7 @@ from rich.console import Console
 
 from nano_kernel_agent import agent, cli
 from nano_kernel_agent.agent import AgentConfig, run_agent
-from nano_kernel_agent.evaluation import BaselineResult, EvaluationResult
+from nano_kernel_agent.evaluation import BaselineResult, EvalConfig, EvaluationResult
 from nano_kernel_agent.gpu_specs import GpuProfile, build_gpu_profile
 from nano_kernel_agent.llm import LlmUsage
 from nano_kernel_agent.optimizer import (
@@ -313,11 +313,11 @@ def test_cli_main_auto_saves_respects_no_save_and_renders_summary(
         lambda **_kw: BaselineResult(eager_ms=16.0, compile_ms=None),
     )
     ev = EvaluationResult(passed=True, stage="passed", median_ms=2.5)
-    seen_synth_cfg: list[SynthesisConfig] = []
-    seen_opt_cfg: list[OptimizationConfig] = []
+    seen_synth_eval: list[EvalConfig] = []
+    seen_opt_eval: list[EvalConfig] = []
 
     def fake_synth(**kw: object) -> SynthesisResult:
-        seen_synth_cfg.append(cast(SynthesisConfig, kw["config"]))
+        seen_synth_eval.append(cast(EvalConfig, kw["eval_config"]))
         return SynthesisResult(
             passed=True,
             code=INIT_CODE,
@@ -326,7 +326,7 @@ def test_cli_main_auto_saves_respects_no_save_and_renders_summary(
         )
 
     def fake_opt(**kw: object) -> OptimizationResult:
-        seen_opt_cfg.append(cast(OptimizationConfig, kw["config"]))
+        seen_opt_eval.append(cast(EvalConfig, kw["eval_config"]))
         return _fake_opt_result(best_ms=2.0)
 
     monkeypatch.setattr(agent, "synthesize_kernel", fake_synth)
@@ -367,10 +367,9 @@ def test_cli_main_auto_saves_respects_no_save_and_renders_summary(
     assert (exact_dir / "best_kernel.py").is_file()
     assert (exact_dir / "trace.json").is_file()
     assert (exact_dir / "run.log").is_file()
-    assert seen_synth_cfg[-1].atol == pytest.approx(0.01)
-    assert seen_synth_cfg[-1].rtol == pytest.approx(0.02)
-    assert seen_opt_cfg[-1].atol == pytest.approx(0.01)
-    assert seen_opt_cfg[-1].rtol == pytest.approx(0.02)
+    assert seen_synth_eval[-1].atol == pytest.approx(0.01)
+    assert seen_synth_eval[-1].rtol == pytest.approx(0.02)
+    assert seen_opt_eval[-1] == seen_synth_eval[-1]
 
     # --no-save writes nothing
     nosave_root = tmp_path / "nosave_root"

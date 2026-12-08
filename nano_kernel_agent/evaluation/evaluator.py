@@ -16,7 +16,17 @@ from pathlib import Path
 
 from nano_kernel_agent.evaluation.ast_checker import check_triton_code
 
-DEFAULT_SEEDS: tuple[int, ...] = (0, 1, 2)
+
+@dataclass(frozen=True, slots=True)
+class EvalConfig:
+    """Shared correctness and benchmarking settings for evaluation workers."""
+
+    seeds: tuple[int, ...] = (0, 1, 2)
+    warmup: int = 10
+    repeat: int = 50
+    timeout_s: float = 120.0
+    atol: float | None = None
+    rtol: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -115,15 +125,11 @@ def evaluate_kernel(
     *,
     task_path: str | Path,
     kernel_code: str,
-    seeds: Sequence[int] = DEFAULT_SEEDS,
-    atol: float | None = None,
-    rtol: float | None = None,
-    warmup: int = 10,
-    repeat: int = 50,
+    config: EvalConfig | None = None,
     benchmark: bool = True,
-    timeout_s: float = 120.0,
 ) -> EvaluationResult:
     """Evaluate candidate Triton `ModelNew` via AST checks and isolated GPU worker."""
+    cfg = config or EvalConfig()
     if not (task_file := Path(task_path).resolve()).is_file():
         return EvaluationResult(
             passed=False, stage="error", error=f"Task file not found: {task_file}"
@@ -146,16 +152,16 @@ def evaluate_kernel(
             "--kernel",
             str(cand_path),
             "--seeds",
-            ",".join(str(s) for s in seeds),
+            ",".join(str(s) for s in cfg.seeds),
             "--warmup",
-            str(warmup),
+            str(cfg.warmup),
             "--repeat",
-            str(repeat),
+            str(cfg.repeat),
         ]
-        if atol is not None:
-            worker_args.extend(["--atol", str(atol)])
-        if rtol is not None:
-            worker_args.extend(["--rtol", str(rtol)])
+        if cfg.atol is not None:
+            worker_args.extend(["--atol", str(cfg.atol)])
+        if cfg.rtol is not None:
+            worker_args.extend(["--rtol", str(cfg.rtol)])
         if not benchmark:
             worker_args.append("--no-benchmark")
 
@@ -163,7 +169,7 @@ def evaluate_kernel(
             worker_args,
             result_path=result_path,
             triton_cache_dir=tmp_dir / ".triton_cache",
-            timeout_s=timeout_s,
+            timeout_s=cfg.timeout_s,
         )
         if data is None:
             return EvaluationResult(passed=False, stage=err_stage, error=err_msg)
@@ -181,15 +187,15 @@ def evaluate_kernel(
 def benchmark_baselines(
     *,
     task_path: str | Path,
-    seed: int = 0,
-    warmup: int = 10,
-    repeat: int = 50,
+    config: EvalConfig | None = None,
     timeout_s: float = 180.0,
 ) -> BaselineResult:
     """Measure PyTorch Eager and `torch.compile` median latencies in a worker."""
     if not (task_file := Path(task_path).resolve()).is_file():
         return BaselineResult(error=f"Task file not found: {task_file}")
 
+    cfg = config or EvalConfig()
+    seed = cfg.seeds[0] if cfg.seeds else 0
     with tempfile.TemporaryDirectory(prefix="nano_base_") as tmp:
         tmp_dir = Path(tmp)
         result_path = tmp_dir / "baseline.json"
@@ -201,9 +207,9 @@ def benchmark_baselines(
             "--seeds",
             str(seed),
             "--warmup",
-            str(warmup),
+            str(cfg.warmup),
             "--repeat",
-            str(repeat),
+            str(cfg.repeat),
         ]
         data, _err_stage, err_msg = _run_worker(
             worker_args,
@@ -242,10 +248,9 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 
 def _main(argv: Sequence[str] | None = None) -> int:
     ns = _parse_args(argv)
+    eval_cfg = EvalConfig(warmup=ns.warmup, repeat=ns.repeat)
     if ns.kernel is None:
-        base = benchmark_baselines(
-            task_path=ns.task, warmup=ns.warmup, repeat=ns.repeat
-        )
+        base = benchmark_baselines(task_path=ns.task, config=eval_cfg)
         if not base.ok:
             print(f"Baseline failed: {base.error}", file=sys.stderr)
             return 1
@@ -258,9 +263,7 @@ def _main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     code = ns.kernel.read_text(encoding="utf-8")
-    res = evaluate_kernel(
-        task_path=ns.task, kernel_code=code, warmup=ns.warmup, repeat=ns.repeat
-    )
+    res = evaluate_kernel(task_path=ns.task, kernel_code=code, config=eval_cfg)
     if not res.passed:
         print(f"FAILED [{res.stage}]: {res.error}", file=sys.stderr)
         return 1
