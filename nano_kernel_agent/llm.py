@@ -44,6 +44,7 @@ class LlmConfig:
     api_key: str
     base_url: str | None = None
     temperature: float | None = None
+    reasoning_effort: str | None = "high"
     timeout_s: float = 600.0
     max_retries: int = 5
 
@@ -59,6 +60,7 @@ class LlmConfig:
         model: str | None = None,
         *,
         temperature: float | None = None,
+        reasoning_effort: str | None = "high",
         env_path: Path | None = None,
     ) -> LlmConfig:
         """Load gateway settings from `.env` and environment variables."""
@@ -70,6 +72,7 @@ class LlmConfig:
             api_key=key,
             base_url=os.getenv("OPENAI_BASE_URL", "").strip() or None,
             temperature=temperature,
+            reasoning_effort=reasoning_effort,
         )
 
 
@@ -93,28 +96,45 @@ class LlmClient:
             return self._total_usage
 
     def chat(self, messages: Sequence[dict[str, str]]) -> LlmResponse:
-        """Send chat messages and return text with recorded token usage."""
-        extra = (
-            {"temperature": self.config.temperature}
-            if self.config.temperature is not None
-            else {}
-        )
-        resp = self._client.chat.completions.create(
+        """Stream chat completion chunks and assemble text with token usage."""
+        extra: dict[str, object] = {
+            "stream": True,
+            "stream_options": {"include_usage": True},
+        }
+        if self.config.temperature is not None:
+            extra["temperature"] = self.config.temperature
+        if self.config.reasoning_effort is not None:
+            extra["reasoning_effort"] = self.config.reasoning_effort
+
+        stream = self._client.chat.completions.create(
             model=self.config.model, messages=list(messages), **extra
         )
-        u = resp.usage
-        usage = (
-            LlmUsage(
-                u.prompt_tokens or 0, u.completion_tokens or 0, u.total_tokens or 0
-            )
-            if u is not None
-            else LlmUsage()
-        )
+        parts: list[str] = []
+        saw_choice = False
+        usage = LlmUsage()
+        try:
+            for chunk in stream:
+                if (u := getattr(chunk, "usage", None)) is not None:
+                    usage = LlmUsage(
+                        u.prompt_tokens or 0,
+                        u.completion_tokens or 0,
+                        u.total_tokens or 0,
+                    )
+                if chunk.choices:
+                    saw_choice = True
+                    delta = chunk.choices[0].delta
+                    if delta is not None and delta.content:
+                        parts.append(delta.content)
+        finally:
+            close = getattr(stream, "close", None)
+            if callable(close):
+                close()
+
         with self._usage_lock:
             self._total_usage = self._total_usage + usage
-        if not resp.choices:
+        if not saw_choice:
             raise RuntimeError("LLM returned empty choices")
-        return LlmResponse(text=resp.choices[0].message.content or "", usage=usage)
+        return LlmResponse(text="".join(parts), usage=usage)
 
     def complete(
         self, user_prompt: str, *, system_prompt: str | None = None

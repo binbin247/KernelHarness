@@ -36,7 +36,16 @@ def test_config_from_env_loads_dotenv_and_defaults(
     assert cfg.base_url == "https://gw.local/v1"
     assert cfg.model == "test/model"
     assert cfg.temperature is None
+    assert cfg.reasoning_effort == "high"
     assert LlmConfig.from_env("custom/model", env_path=env_file).model == "custom/model"
+    assert (
+        LlmConfig.from_env(reasoning_effort="low", env_path=env_file).reasoning_effort
+        == "low"
+    )
+    assert (
+        LlmConfig.from_env(reasoning_effort=None, env_path=env_file).reasoning_effort
+        is None
+    )
 
 
 def test_config_from_env_requires_api_key_and_model(
@@ -62,15 +71,46 @@ def test_client_complete_messages_temperature_and_thread_safe_usage(
     captured_kwargs: list[dict[str, object]] = []
     init_kwargs: dict[str, object] = {}
 
+    class FakeStream:
+        def __init__(self, chunks: list[object]) -> None:
+            self._chunks = chunks
+            self.closed = False
+
+        def __iter__(self) -> object:
+            return iter(self._chunks)
+
+        def close(self) -> None:
+            self.closed = True
+
+    created_streams: list[FakeStream] = []
+
     class FakeCompletions:
         def create(self, **kwargs: object) -> object:
             captured_kwargs.append(kwargs)
-            return SimpleNamespace(
-                choices=[SimpleNamespace(message=SimpleNamespace(content="OK"))],
-                usage=SimpleNamespace(
-                    prompt_tokens=10, completion_tokens=5, total_tokens=15
-                ),
+            stream = FakeStream(
+                [
+                    SimpleNamespace(
+                        choices=[SimpleNamespace(delta=SimpleNamespace(content=None))],
+                        usage=None,
+                    ),
+                    SimpleNamespace(
+                        choices=[SimpleNamespace(delta=SimpleNamespace(content="O"))],
+                        usage=None,
+                    ),
+                    SimpleNamespace(
+                        choices=[SimpleNamespace(delta=SimpleNamespace(content="K"))],
+                        usage=None,
+                    ),
+                    SimpleNamespace(
+                        choices=[],
+                        usage=SimpleNamespace(
+                            prompt_tokens=10, completion_tokens=5, total_tokens=15
+                        ),
+                    ),
+                ]
             )
+            created_streams.append(stream)
+            return stream
 
     class FakeOpenAI:
         def __init__(self, **kwargs: object) -> None:
@@ -86,10 +126,19 @@ def test_client_complete_messages_temperature_and_thread_safe_usage(
     res = client.complete("hello")
     assert res == LlmResponse(text="OK", usage=LlmUsage(10, 5, 15))
     assert captured_kwargs[-1]["messages"] == [{"role": "user", "content": "hello"}]
+    assert captured_kwargs[-1]["stream"] is True
+    assert captured_kwargs[-1]["stream_options"] == {"include_usage": True}
     assert "temperature" not in captured_kwargs[-1]
+    assert captured_kwargs[-1]["reasoning_effort"] == "high"
+    assert created_streams[-1].closed
 
     client_temp = LlmClient(
-        LlmConfig(model="test/model", api_key="dummy", temperature=0.3)
+        LlmConfig(
+            model="test/model",
+            api_key="dummy",
+            temperature=0.3,
+            reasoning_effort="low",
+        )
     )
     client_temp.complete("hi", system_prompt="sys")
     assert captured_kwargs[-1]["messages"] == [
@@ -97,6 +146,7 @@ def test_client_complete_messages_temperature_and_thread_safe_usage(
         {"role": "user", "content": "hi"},
     ]
     assert captured_kwargs[-1]["temperature"] == 0.3
+    assert captured_kwargs[-1]["reasoning_effort"] == "low"
 
     with ThreadPoolExecutor(max_workers=4) as pool:
         results = list(pool.map(lambda i: client.complete(f"msg-{i}"), range(4)))
@@ -106,13 +156,19 @@ def test_client_complete_messages_temperature_and_thread_safe_usage(
     client.complete("no-sys", system_prompt="")
     assert captured_kwargs[-1]["messages"] == [{"role": "user", "content": "no-sys"}]
 
+    client_no_effort = LlmClient(
+        LlmConfig(model="test/model", api_key="dummy", reasoning_effort=None)
+    )
+    client_no_effort.complete("plain")
+    assert "reasoning_effort" not in captured_kwargs[-1]
+
 
 def test_client_raises_on_empty_choices(monkeypatch: pytest.MonkeyPatch) -> None:
     class EmptyOpenAI:
         def __init__(self, **_: object) -> None:
             self.chat = SimpleNamespace(
                 completions=SimpleNamespace(
-                    create=lambda **__: SimpleNamespace(choices=[], usage=None)
+                    create=lambda **__: [SimpleNamespace(choices=[], usage=None)]
                 )
             )
 
