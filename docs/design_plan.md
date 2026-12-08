@@ -100,7 +100,7 @@ nano_kernel_agent/
 │   │   ├── prompt_manager.py   # Jinja2 模板渲染与结构化输出解析（代码/假设/诊断/反思）
 │   │   └── templates/          # 6 个纯 Jinja2 模板（system/synthesis/repair/diagnose/optimize/reflexion.j2）
 │   ├── llm.py                  # 极简 OpenAI-compatible completion 客户端（LlmClient/LlmResponse）
-│   ├── synthesizer.py          # Phase 1：从 PyTorch Model 并行合成 Triton ModelNew + 报错自动修复
+│   ├── synthesizer.py          # Phase 1：从 PyTorch Model 合成 Triton ModelNew + 最多 5 轮报错自动修复
 │   ├── agent.py                # Phase 2：NCU 硬件引导 Diagnose → Optimize → Reflexion 优化闭环与总编排
 │   └── cli.py                  # 命令行入口（含 UTF-8 stdout reconfigure）+ 基线对比表 + runs/ 落盘
 ├── tasks/                      # 标准 KernelBench 格式自包含任务

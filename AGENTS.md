@@ -21,6 +21,7 @@ Treat core parts and paths of the code much more carefully than others. Changes 
 - `nano_kernel_agent/evaluation/ast_checker.py`: Static AST contract and anti-reward-hacking checker for Triton `ModelNew` candidates.
 - `nano_kernel_agent/evaluation/evaluator.py`: Subprocess-isolated candidate evaluator and Eager/`torch.compile` baseline benchmarker.
 - `nano_kernel_agent/evaluation/evaluator_worker.py`: Standalone GPU subprocess worker for multi-seed correctness checks and L2-flushed CUDA timing.
+- `nano_kernel_agent/synthesizer.py`: Phase 1 single-stream PyTorch-to-Triton synthesis and iterative repair loop (`synthesize_kernel`, `SynthesisConfig`, `SynthesisResult`).
 
 ### Bug Fixes
 
