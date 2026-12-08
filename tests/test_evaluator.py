@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -15,6 +16,10 @@ from nano_kernel_agent.evaluation import (
     benchmark_baselines,
     check_triton_code,
     evaluate_kernel,
+)
+from nano_kernel_agent.evaluation.evaluator_worker import (
+    _select_shape_overrides,
+    load_module,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -357,6 +362,65 @@ def test_evaluate_kernel_short_circuits_and_handles_worker_failures(
     assert base_res == BaselineResult(eager_ms=4.2, compile_ms=1.6)
 
 
+def test_load_module_overrides_recomputes_derived_globals_and_registers_sys_modules(
+    tmp_path: Path,
+) -> None:
+    task_file = tmp_path / "derived_task.py"
+    task_file.write_text(
+        "batch_size: int = 32\n"
+        "in_features = 1024\n"
+        "N = 2048 * 2\n"
+        "out_features = in_features * 2\n"
+        "bias_shape = (out_features, 1, 1)\n"
+        "kernel_size = 3\n"
+        "use_bias = True\n",
+        encoding="utf-8",
+    )
+    mod_name = "_test_nano_derived_mod"
+    base = load_module(task_file, mod_name)
+    assert sys.modules[mod_name] is base
+    assert base.out_features == 2048 and base.N == 4096
+
+    overrides = _select_shape_overrides(task_file, base, is_valid=lambda _ov: True)
+    assert overrides == {"batch_size": 11, "in_features": 259, "N": 1027}
+
+    perturbed = load_module(task_file, mod_name, overrides)
+    assert sys.modules[mod_name] is perturbed
+    assert perturbed.batch_size == 11
+    assert perturbed.in_features == 259
+    assert perturbed.N == 1027
+    assert perturbed.out_features == 518
+    assert perturbed.bias_shape == (518, 1, 1)
+    assert perturbed.kernel_size == 3
+    assert perturbed.use_bias is True
+    sys.modules.pop(mod_name, None)
+
+
+def test_select_shape_overrides_greedily_drops_invalid_globals(tmp_path: Path) -> None:
+    task_file = tmp_path / "grouped_task.py"
+    task_file.write_text(
+        "batch_size = 32\nchannels = 64\nseq_len = 512\ngroups = 8\n",
+        encoding="utf-8",
+    )
+    base = load_module(task_file, "_test_nano_grouped_mod")
+
+    # Reject any override where channels is not divisible by groups=8
+    def valid(ov: dict[str, int]) -> bool:
+        return ov.get("channels", 64) % 8 == 0
+
+    kept = _select_shape_overrides(task_file, base, is_valid=valid)
+    assert kept == {"batch_size": 11, "seq_len": 131}
+
+    no_sizes = tmp_path / "no_sizes.py"
+    no_sizes.write_text("dim = 1\nshape = (128, 128)\n", encoding="utf-8")
+    no_sizes_mod = load_module(no_sizes, "_test_nano_nosizes_mod")
+    assert (
+        _select_shape_overrides(no_sizes, no_sizes_mod, is_valid=lambda _: True) == {}
+    )
+    sys.modules.pop("_test_nano_grouped_mod", None)
+    sys.modules.pop("_test_nano_nosizes_mod", None)
+
+
 @pytest.mark.gpu
 def test_evaluate_kernel_and_baselines_live_gpu_smoke() -> None:
     """End-to-end GPU test verifying fixture, error stages, and baselines."""
@@ -408,6 +472,20 @@ def test_evaluate_kernel_and_baselines_live_gpu_smoke() -> None:
         benchmark=False,
     )
     assert not bad_init_res.passed and bad_init_res.stage == "init"
+
+    # 3b. Kernel hardcoding hidden_size=4096 must fail on perturbed shapes
+    hardcoded_code = fixture_code.replace(
+        "mean_sq = tl.sum(hidden * hidden, axis=0) / n_cols",
+        "mean_sq = tl.sum(hidden * hidden, axis=0) / 4096",
+    )
+    hardcoded_res = evaluate_kernel(
+        task_path=task_file,
+        kernel_code=hardcoded_code,
+        seeds=(0,),
+        benchmark=False,
+    )
+    assert not hardcoded_res.passed and hardcoded_res.stage == "correctness"
+    assert "shapes{" in hardcoded_res.error
 
     # 4. Baselines (Eager + torch.compile)
     base = benchmark_baselines(task_path=task_file, warmup=5, repeat=20)
