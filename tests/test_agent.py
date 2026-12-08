@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import io
 import json
+from collections.abc import Callable
 from pathlib import Path
+from typing import cast
 
 import pytest
 from rich.console import Console
@@ -160,6 +162,60 @@ def test_run_agent_full_pipeline_writes_best_kernel_and_trace_json(
     assert trace["summary"]["speedup_vs_eager"] == pytest.approx(8.0)
     assert trace["optimization"]["stop_reason"] == "at_roofline"
     assert trace["synthesis"]["passed"] is True
+
+
+def test_run_agent_checkpoints_trace_after_each_phase_and_round(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    task_file = tmp_path / "task.py"
+    task_file.write_text("pass\n", encoding="utf-8")
+    run_dir = tmp_path / "ckpt_run"
+    trace_path = run_dir / "trace.json"
+
+    def read_trace() -> dict[str, dict[str, object]]:
+        return json.loads(trace_path.read_text(encoding="utf-8"))
+
+    monkeypatch.setattr(
+        agent,
+        "benchmark_baselines",
+        lambda **_kw: BaselineResult(eager_ms=16.0, compile_ms=2.4),
+    )
+
+    def fake_synth(**_kw: object) -> SynthesisResult:
+        trace = read_trace()
+        assert trace["baseline"]["eager_ms"] == pytest.approx(16.0)
+        assert trace["summary"]["ok"] is False
+        ev = EvaluationResult(passed=True, stage="passed", median_ms=2.5)
+        return SynthesisResult(True, INIT_CODE, ev, (AttemptRecord(0, INIT_CODE, ev),))
+
+    def fake_opt(**kw: object) -> OptimizationResult:
+        assert read_trace()["summary"]["best_ms"] == pytest.approx(2.5)
+        assert (run_dir / "best_kernel.py").read_text(encoding="utf-8") == INIT_CODE
+        ev = EvaluationResult(passed=True, stage="passed", median_ms=2.0)
+        on_round = cast(Callable[[OptRoundRecord], None], kw["on_round"])
+        on_round(OptRoundRecord(1, "faster", 2.5, 2.0, True, OPT_CODE, ev))
+        on_round(OptRoundRecord(2, "slower", 2.0, 2.2, False, INIT_CODE, ev))
+        trace = read_trace()
+        rounds = trace["optimization"]["rounds"]
+        assert trace["optimization"]["stop_reason"] == "running"
+        assert isinstance(rounds, list) and len(rounds) == 2
+        assert trace["summary"]["best_ms"] == pytest.approx(2.0)
+        assert (run_dir / "best_kernel.py").read_text(encoding="utf-8") == OPT_CODE
+        raise RuntimeError("killed mid Phase 2")
+
+    seen_rounds: list[int] = []
+    monkeypatch.setattr(agent, "synthesize_kernel", fake_synth)
+    monkeypatch.setattr(agent, "optimize_kernel", fake_opt)
+    with pytest.raises(RuntimeError, match="killed mid Phase 2"):
+        run_agent(
+            task_path=task_file,
+            llm=FakeLlm(),  # type: ignore[arg-type]
+            gpu_profile=_fake_gpu(),
+            output_dir=run_dir,
+            on_opt_round=lambda rec: seen_rounds.append(rec.round_idx),
+        )
+    assert seen_rounds == [1, 2]
+    assert read_trace()["summary"]["ok"] is True
 
 
 def test_run_agent_init_kernel_max_rounds_zero_and_phase1_failure(

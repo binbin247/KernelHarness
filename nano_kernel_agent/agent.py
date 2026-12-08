@@ -257,22 +257,32 @@ def run_agent(
         repeat=cfg.baseline_repeat,
         timeout_s=cfg.baseline_timeout_s,
     )
-    if not baseline.ok:
-        emit(f"[baseline] FAILED: {baseline.error}")
+
+    def checkpoint(
+        synthesis: SynthesisResult | None = None,
+        optimization: OptimizationResult | None = None,
+        best_code: str = "",
+        best_ms: float | None = None,
+    ) -> AgentResult:
+        """Build the current result and persist it so killed runs keep progress."""
         result = AgentResult(
             task_name=task_file.stem,
             task_path=task_file,
             gpu_profile=profile,
             baseline=baseline,
-            synthesis=None,
-            optimization=None,
-            best_code="",
-            best_ms=None,
+            synthesis=synthesis,
+            optimization=optimization,
+            best_code=best_code,
+            best_ms=best_ms,
             llm_usage=llm.total_usage,
             output_dir=run_dir,
         )
         _write_artifacts(run_dir, result)
         return result
+
+    if not baseline.ok:
+        emit(f"[baseline] FAILED: {baseline.error}")
+        return checkpoint()
 
     compile_str = (
         f"{baseline.compile_ms:.3f} ms"
@@ -280,6 +290,7 @@ def run_agent(
         else "unavailable"
     )
     emit(f"[baseline] Eager={baseline.eager_ms:.3f} ms | torch.compile={compile_str}")
+    checkpoint()
 
     # Stage 1: Phase 1 synthesis (or load user-provided initial kernel)
     synthesis: SynthesisResult | None = None
@@ -301,64 +312,54 @@ def run_agent(
             on_attempt=on_synth_attempt,
         )
         if not synthesis.passed:
-            result = AgentResult(
-                task_name=task_file.stem,
-                task_path=task_file,
-                gpu_profile=profile,
-                baseline=baseline,
-                synthesis=synthesis,
-                optimization=None,
-                best_code="",
-                best_ms=None,
-                llm_usage=llm.total_usage,
-                output_dir=run_dir,
-            )
-            _write_artifacts(run_dir, result)
-            return result
+            return checkpoint(synthesis)
         initial_code = synthesis.code
         initial_ms = synthesis.eval_result.median_ms
+        checkpoint(synthesis, best_code=initial_code, best_ms=initial_ms)
+
+    if cfg.optimization.max_rounds <= 0:
+        return checkpoint(synthesis, best_code=initial_code, best_ms=initial_ms)
 
     # Stage 2: Phase 2 NCU-guided Roofline optimization
-    optimization: OptimizationResult | None = None
-    best_code = initial_code
-    best_ms = initial_ms
+    rounds: list[OptRoundRecord] = []
 
-    if cfg.optimization.max_rounds > 0:
-        emit(
-            f"[phase 2] starting NCU-guided optimization "
-            f"(max_rounds={cfg.optimization.max_rounds}, "
-            f"patience={cfg.optimization.patience})..."
+    def on_round(rec: OptRoundRecord) -> None:
+        rounds.append(rec)
+        best = next((r for r in reversed(rounds) if r.accepted), None)
+        best_code = best.code if best else initial_code
+        best_ms = best.after_ms if best else rounds[0].before_ms
+        partial = OptimizationResult(
+            initial_ms=rounds[0].before_ms,
+            best_ms=best_ms,
+            best_code=best_code,
+            stop_reason="running",
+            rounds=tuple(rounds),
         )
-        optimization = optimize_kernel(
-            task_path=task_file,
-            initial_code=initial_code,
-            initial_ms=initial_ms,
-            baseline_ms=baseline.eager_ms,
-            llm=llm,
-            gpu_profile=profile,
-            config=cfg.optimization,
-            output_dir=run_dir / "optimization" if run_dir is not None else None,
-            on_round=on_opt_round,
-            on_status=on_status,
-        )
-        if optimization.ok:
-            best_code = optimization.best_code
-            best_ms = optimization.best_ms
-        elif init_file is not None:
-            best_code = ""
-            best_ms = None
+        checkpoint(synthesis, partial, best_code, best_ms)
+        if on_opt_round is not None:
+            on_opt_round(rec)
 
-    result = AgentResult(
-        task_name=task_file.stem,
-        task_path=task_file,
-        gpu_profile=profile,
-        baseline=baseline,
-        synthesis=synthesis,
-        optimization=optimization,
-        best_code=best_code,
-        best_ms=best_ms,
-        llm_usage=llm.total_usage,
-        output_dir=run_dir,
+    emit(
+        f"[phase 2] starting NCU-guided optimization "
+        f"(max_rounds={cfg.optimization.max_rounds}, "
+        f"patience={cfg.optimization.patience})..."
     )
-    _write_artifacts(run_dir, result)
-    return result
+    optimization = optimize_kernel(
+        task_path=task_file,
+        initial_code=initial_code,
+        initial_ms=initial_ms,
+        baseline_ms=baseline.eager_ms,
+        llm=llm,
+        gpu_profile=profile,
+        config=cfg.optimization,
+        output_dir=run_dir / "optimization" if run_dir is not None else None,
+        on_round=on_round,
+        on_status=on_status,
+    )
+    if optimization.ok:
+        return checkpoint(
+            synthesis, optimization, optimization.best_code, optimization.best_ms
+        )
+    if init_file is not None:
+        return checkpoint(synthesis, optimization)
+    return checkpoint(synthesis, optimization, initial_code, initial_ms)

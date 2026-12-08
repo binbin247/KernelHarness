@@ -49,6 +49,9 @@ from nano_kernel_agent.synthesizer import AttemptRecord, SynthesisConfig  # noqa
 DEFAULT_BENCHMARK_DIR = Path("benchmark") / "KernelBench"
 DEFAULT_OUT_DIR = Path("runs") / "kernelbench"
 _TASK_ID_RE = re.compile(r"^(\d+)_")
+_STOP = threading.Event()
+_ACTIVE_LOCK = threading.Lock()
+_ACTIVE_PROCS: set[subprocess.Popen[bytes]] = set()
 
 _CSV_FIELDS = (
     "level",
@@ -92,6 +95,33 @@ def _configure_utf8_stdio() -> None:
 
 def _ts() -> str:
     return datetime.now().strftime("%H:%M:%S")
+
+
+def _kill_tree(pid: int) -> None:
+    """SIGKILL `pid` and all descendants, including workers in their own sessions."""
+    children: dict[int, list[int]] = {}
+    for stat in Path("/proc").glob("[0-9]*/stat"):
+        with contextlib.suppress(OSError, ValueError, IndexError):
+            ppid = int(stat.read_text().rsplit(")", 1)[1].split()[1])
+            children.setdefault(ppid, []).append(int(stat.parent.name))
+    stack = [pid]
+    while stack:
+        cur = stack.pop()
+        stack.extend(children.get(cur, ()))
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(cur, signal.SIGKILL)
+
+
+def _stop_and_kill_active() -> None:
+    with _ACTIVE_LOCK:
+        _STOP.set()
+        procs = list(_ACTIVE_PROCS)
+    for proc in procs:
+        _kill_tree(proc.pid)
+
+
+def _raise_interrupt(_signum: int, _frame: object) -> None:
+    raise KeyboardInterrupt
 
 
 def parse_id_filter(spec: str | None) -> set[int] | None:
@@ -377,6 +407,8 @@ def _run_single_worker(ns: argparse.Namespace) -> int:
             max_repair_rounds=ns.max_repairs,
             eval_warmup=ns.warmup,
             eval_repeat=ns.repeat,
+            atol=ns.atol,
+            rtol=ns.rtol,
         ),
         optimization=OptimizationConfig(
             max_rounds=ns.max_rounds,
@@ -384,6 +416,8 @@ def _run_single_worker(ns: argparse.Namespace) -> int:
             min_improvement_pct=ns.min_improvement_pct,
             eval_warmup=ns.warmup,
             eval_repeat=ns.repeat,
+            atol=ns.atol,
+            rtol=ns.rtol,
         ),
         baseline_warmup=ns.warmup,
         baseline_repeat=ns.repeat,
@@ -407,8 +441,8 @@ def _run_task_subprocess(
     task_dir: Path,
     gpu_id: str,
     ns: argparse.Namespace,
-) -> dict[str, object]:
-    """Execute one task in an isolated subprocess pinned to `gpu_id`."""
+) -> dict[str, object] | None:
+    """Execute one task in a subprocess pinned to `gpu_id`; None if interrupted."""
     task_dir.mkdir(parents=True, exist_ok=True)
     log_path = task_dir / "run.log"
     trace_path = task_dir / "trace.json"
@@ -438,23 +472,30 @@ def _run_task_subprocess(
         str(ns.warmup),
         "--repeat",
         str(ns.repeat),
+        "--atol",
+        str(ns.atol),
+        "--rtol",
+        str(ns.rtol),
     ]
 
     t0 = time.monotonic()
     with log_path.open("w", encoding="utf-8") as log_file:
-        proc = subprocess.Popen(
-            cmd,
-            cwd=str(REPO_ROOT),
-            env=env,
-            stdout=log_file,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-        )
+        with _ACTIVE_LOCK:
+            if _STOP.is_set():
+                return None
+            proc = subprocess.Popen(
+                cmd,
+                cwd=str(REPO_ROOT),
+                env=env,
+                stdout=log_file,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+            _ACTIVE_PROCS.add(proc)
         try:
             proc.wait(timeout=ns.task_timeout_s)
         except subprocess.TimeoutExpired:
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            _kill_tree(proc.pid)
             proc.wait()
             wall_s = time.monotonic() - t0
             return _row_from_trace(
@@ -464,19 +505,21 @@ def _run_task_subprocess(
                 fallback_status="timeout",
                 fallback_error=f"Task timed out after {ns.task_timeout_s:.0f}s",
             )
+        finally:
+            with _ACTIVE_LOCK:
+                _ACTIVE_PROCS.discard(proc)
+
+    if _STOP.is_set() and proc.returncode < 0:
+        trace_path.unlink(missing_ok=True)
+        return None
 
     wall_s = time.monotonic() - t0
-    fallback_status = "failed" if proc.returncode != 0 else "ok"
     fallback_err = (
-        "" if proc.returncode == 0 else f"exit rc={proc.returncode} (see run.log)"
+        "missing trace.json (see run.log)"
+        if proc.returncode == 0
+        else f"exit rc={proc.returncode} (see run.log)"
     )
-    return _row_from_trace(
-        task,
-        trace_path,
-        wall_s=wall_s,
-        fallback_status=fallback_status,
-        fallback_error=fallback_err,
-    )
+    return _row_from_trace(task, trace_path, wall_s=wall_s, fallback_error=fallback_err)
 
 
 def _format_task_progress(
@@ -555,8 +598,8 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--task-timeout-s",
         type=float,
-        default=1800.0,
-        help="Per-task subprocess timeout in seconds (default: 1800)",
+        default=10800.0,
+        help="Per-task subprocess timeout in seconds (default: 10800)",
     )
     parser.add_argument(
         "--max-repairs", type=int, default=5, help="Phase 1 max repairs"
@@ -571,6 +614,18 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--warmup", type=int, default=10, help="Benchmark warmup runs")
     parser.add_argument("--repeat", type=int, default=50, help="Benchmark timed runs")
+    parser.add_argument(
+        "--atol",
+        type=float,
+        default=1e-2,
+        help="Correctness absolute tolerance (default: 1e-2, as in KernelBench)",
+    )
+    parser.add_argument(
+        "--rtol",
+        type=float,
+        default=1e-2,
+        help="Correctness relative tolerance (default: 1e-2, as in KernelBench)",
+    )
 
     # Internal single-task worker flags (used by parent dispatcher)
     parser.add_argument(
@@ -642,7 +697,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     def worker_loop(gpu_id: str) -> None:
         nonlocal completed_count
-        while True:
+        while not _STOP.is_set():
             try:
                 task = pending.get_nowait()
             except queue.Empty:
@@ -653,6 +708,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 flush=True,
             )
             row = _run_task_subprocess(task, task_dir=task_dir, gpu_id=gpu_id, ns=ns)
+            if row is None:
+                return
             with lock:
                 rows.append(row)
                 completed_count += 1
@@ -663,14 +720,39 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
             pending.task_done()
 
-    threads = [
-        threading.Thread(target=worker_loop, args=(gpu_id,), daemon=True)
-        for gpu_id in gpus
-    ]
-    for th in threads:
-        th.start()
-    for th in threads:
-        th.join()
+    # Wait on a semaphore instead of Thread.join(): on Python < 3.13 a Ctrl+C that
+    # interrupts join() marks the still-running thread as stopped (bpo-45274).
+    finished = threading.Semaphore(0)
+
+    def run_worker(gpu_id: str) -> None:
+        try:
+            worker_loop(gpu_id)
+        finally:
+            finished.release()
+
+    signal.signal(signal.SIGTERM, _raise_interrupt)
+    for gpu_id in gpus:
+        threading.Thread(target=run_worker, args=(gpu_id,), daemon=True).start()
+    done = 0
+    try:
+        while done < len(gpus):
+            finished.acquire()
+            done += 1
+    except KeyboardInterrupt:
+        _stop_and_kill_active()
+        deadline = time.monotonic() + 30
+        while done < len(gpus) and finished.acquire(
+            timeout=max(0.0, deadline - time.monotonic())
+        ):
+            done += 1
+        with lock:
+            write_summary(out_dir, rows)
+        print(
+            f"[{_ts()}] Interrupted: killed running tasks (rerun to resume).",
+            file=sys.stderr,
+            flush=True,
+        )
+        return 130
 
     aggregate = write_summary(out_dir, rows)
     _print_aggregate_table(aggregate, out_dir)
