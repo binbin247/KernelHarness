@@ -24,8 +24,11 @@ UV_LINK_MODE=copy uv pip install --python .venv/bin/python -r requirements.txt
 # Environment sanity check:
 CUDA_VISIBLE_DEVICES=6,7 .venv/bin/python -c "import torch, triton, openai, pydantic; print(torch.__version__, triton.__version__, torch.cuda.device_count())"
 
-# Unit tests:
+# Offline unit tests (skips `@pytest.mark.gpu` by default):
 .venv/bin/pytest -q
+
+# Live GPU / NCU smoke tests:
+CUDA_VISIBLE_DEVICES=7 .venv/bin/pytest -m gpu -v -s
 
 # Lint & format (Python 88-char limit, configured in ruff.toml):
 .venv/bin/pre-commit run

@@ -188,3 +188,102 @@ def test_next_round_csv_path_increments_without_colliding(tmp_path: Path) -> Non
     p1.unlink()
     p_next = next_round_csv_path("add_rmsnorm", output_dir=tmp_path)
     assert p_next.name == "add_rmsnorm_round_004.csv"
+
+
+@pytest.mark.gpu
+def test_profile_kernel_live_ncu_smoke(tmp_path: Path) -> None:
+    """End-to-end GPU smoke test profiling Eager and Triton ModelNew with NCU."""
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA device not available")
+    if profiler.find_ncu_binary() is None:
+        pytest.skip("ncu binary not found")
+
+    task_file = tmp_path / "mini_scale_add.py"
+    task_file.write_text(
+        """
+import torch
+import torch.nn as nn
+
+
+class Model(nn.Module):
+    def __init__(self, n: int) -> None:
+        super().__init__()
+        self.weight = nn.Parameter(torch.ones(n, dtype=torch.bfloat16))
+
+    def forward(self, x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+        return (x + y) * self.weight
+
+
+def get_inputs() -> list[torch.Tensor]:
+    return [
+        torch.randn(1024, 1024, dtype=torch.bfloat16),
+        torch.randn(1024, 1024, dtype=torch.bfloat16),
+    ]
+
+
+def get_init_inputs() -> list[object]:
+    return [1024]
+""".lstrip(),
+        encoding="utf-8",
+    )
+
+    triton_code = """
+import torch
+import torch.nn as nn
+import triton
+import triton.language as tl
+
+
+@triton.jit
+def _mini_scale_add_kernel(
+    x_ptr, y_ptr, w_ptr, out_ptr, n_elements, n_cols, BLOCK_SIZE: tl.constexpr
+):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = offs < n_elements
+    x = tl.load(x_ptr + offs, mask=mask)
+    y = tl.load(y_ptr + offs, mask=mask)
+    w = tl.load(w_ptr + (offs % n_cols), mask=mask)
+    tl.store(out_ptr + offs, (x + y) * w, mask=mask)
+
+
+class ModelNew(nn.Module):
+    def __init__(self, n: int) -> None:
+        super().__init__()
+        self.weight = nn.Parameter(torch.ones(n, dtype=torch.bfloat16))
+
+    def forward(self, x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+        out = torch.empty_like(x)
+        n_elements = x.numel()
+        grid = (triton.cdiv(n_elements, 1024),)
+        _mini_scale_add_kernel[grid](
+            x, y, self.weight, out, n_elements, x.shape[-1], BLOCK_SIZE=1024
+        )
+        return out
+""".lstrip()
+
+    eager_csv = tmp_path / "eager.csv"
+    eager_res = profile_kernel(task_path=task_file, warmup=1, csv_path=eager_csv)
+    assert eager_res.ok, eager_res.error
+    assert eager_res.profile is not None
+    assert eager_res.csv_path == eager_csv.resolve() and eager_csv.is_file()
+    assert eager_res.profile.kernel_count >= 1
+    assert COMPUTE_SOL.key in eager_res.profile.metrics
+    assert MEMORY_SOL.key in eager_res.profile.metrics
+    assert SM_CYCLES.key in eager_res.profile.metrics
+    print(f"\n[Eager]\n{eager_res.to_prompt()}")
+
+    triton_csv = tmp_path / "triton.csv"
+    triton_res = profile_kernel(
+        task_path=task_file,
+        kernel_code=triton_code,
+        warmup=1,
+        csv_path=triton_csv,
+    )
+    assert triton_res.ok, triton_res.error
+    assert triton_res.profile is not None
+    assert triton_res.csv_path == triton_csv.resolve() and triton_csv.is_file()
+    assert "_mini_scale_add_kernel" in triton_res.profile.kernel_name
+    assert triton_res.profile.bottleneck in {"memory", "compute", "underutilized"}
+    print(f"\n[Triton]\n{triton_res.to_prompt()}")
