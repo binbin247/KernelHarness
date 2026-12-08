@@ -85,8 +85,11 @@ nano_kernel_agent/
 ├── nano_kernel_agent/          # 核心包（6 个文件，~700–800 行）
 │   ├── __init__.py
 │   ├── gpu_specs.py            # 动态 GPU 探测 + 轻量静态规格补充表（L40S/H800/H100/A100/4090/3090）+ 架构 Playbook
-│   ├── task.py                 # 自包含任务加载与任务元信息封装
-│   ├── sandbox.py              # AST 防作弊 + spawn 子进程精度校验 + 动态刷 L2 测速
+│   ├── verification/           # AST 反作弊 + 隔离验证与基准测速子包
+│   │   ├── __init__.py         # 统一导出 check_triton_code / verify_kernel / benchmark_baselines
+│   │   ├── ast_checker.py      # 静态 AST 契约与反作弊检查（放行 __init__ 权重容器，封禁 forward 偷调 PyTorch）
+│   │   ├── verifier.py         # 父进程验证与 Eager/torch.compile 基线测速调度器（超时强杀进程组）
+│   │   └── verifier_worker.py  # 独立 GPU 子进程 worker（多 Seed 精度校验 + 动态刷 L2 CUDA Event 测速）
 │   ├── profiling/              # NCU 性能剖析子包
 │   │   ├── __init__.py         # 统一导出 profile_kernel / KernelProfile / ProfileResult
 │   │   ├── metric_schema.py    # NCU 18 指标 Schema（MetricSpec）与 Roofline 阈值单源定义
@@ -95,7 +98,8 @@ nano_kernel_agent/
 │   ├── prompt_templates/       # 纯 Jinja2 模板目录（system/synthesis/repair/diagnose/optimize/reflexion.j2）
 │   ├── prompt_manager.py       # Jinja2 模板渲染与结构化输出解析（代码/假设/诊断/反思）
 │   ├── llm.py                  # 极简 OpenAI-compatible completion 客户端（LlmClient/LlmResponse）
-│   ├── agent.py                # Phase 1 并发合成修复 + Phase 2 硬件引导优化/回滚/Reflexion
+│   ├── synthesizer.py          # Phase 1：从 PyTorch Model 并行合成 Triton ModelNew + 报错自动修复
+│   ├── agent.py                # Phase 2：NCU 硬件引导 Diagnose → Optimize → Reflexion 优化闭环与总编排
 │   └── cli.py                  # 命令行入口（含 UTF-8 stdout reconfigure）+ 基线对比表 + runs/ 落盘
 ├── tasks/                      # 标准 KernelBench 格式自包含任务
 │   ├── add_rmsnorm.py          # Memory-bound: Residual Add + RMSNorm (BF16)
@@ -113,7 +117,7 @@ nano_kernel_agent/
 LLM 生成的候选 Triton 文件对应遵循 KernelBench 的 `ModelNew` 契约（或由评测器同步 `state_dict()` 权重）：
 - `class ModelNew(nn.Module)`：与 `Model` 保持相同的 `__init__` 参数、权重命名与 `forward` 语义，核心计算全部在 `@triton.jit` 内核中完成（AST 防作弊允许 `nn.Module` / `nn.Parameter` 壳子，仍禁止 `nn.Linear` / `F.*` / `torch.matmul` 等 PyTorch 计算回退）。
 
-### 2. `sandbox.py`：三道防线规范
+### 2. `verification/`：三道防线规范
 每次评测严格按顺序过三关，执行阶段运行在独立 `spawn` 子进程中（默认超时 60s，超时强杀进程树）：
 1. **Gate 1 — AST 静态防作弊**（父进程执行）：
    - 必须存在 `@triton.jit` 装饰函数；

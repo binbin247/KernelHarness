@@ -1,0 +1,275 @@
+"""Subprocess-isolated Triton kernel verifier and CUDA latency benchmarker."""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import json
+import os
+import signal
+import subprocess
+import sys
+import tempfile
+from collections.abc import Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from nano_kernel_agent.verification.ast_checker import check_triton_code
+
+DEFAULT_SEEDS: tuple[int, ...] = (0, 1, 2)
+
+
+@dataclass(frozen=True, slots=True)
+class VerificationResult:
+    """Outcome of AST anti-cheat, multi-seed correctness, and optional benchmarking."""
+
+    passed: bool
+    stage: str
+    error: str = ""
+    max_abs_diff: float | None = None
+    max_rel_diff: float | None = None
+    median_ms: float | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class BaselineResult:
+    """Reference median latencies (ms) for PyTorch Eager and torch.compile."""
+
+    eager_ms: float | None = None
+    compile_ms: float | None = None
+    error: str = ""
+    compile_error: str = ""
+
+    @property
+    def ok(self) -> bool:
+        return self.eager_ms is not None
+
+
+def _opt_float(value: Any) -> float | None:
+    return float(value) if isinstance(value, (int, float)) else None
+
+
+def _run_worker(
+    worker_args: Sequence[str],
+    *,
+    result_path: Path,
+    triton_cache_dir: Path,
+    timeout_s: float,
+) -> tuple[dict[str, Any] | None, str, str]:
+    """Execute verifier_worker in its own process group.
+
+    Returns `(payload, error_stage, error_message)`.
+    """
+    env = os.environ.copy()
+    env["TRITON_CACHE_DIR"] = str(triton_cache_dir)
+    env["PYTHONPATH"] = os.pathsep.join(
+        [str(Path(__file__).resolve().parents[2]), *sys.path]
+    )
+    cmd = [
+        sys.executable,
+        "-m",
+        "nano_kernel_agent.verification.verifier_worker",
+        *worker_args,
+        "--result-json",
+        str(result_path),
+    ]
+    proc = subprocess.Popen(
+        cmd,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        proc.communicate()
+        return (
+            None,
+            "timeout",
+            f"Verification worker timed out after {timeout_s:.0f}s",
+        )
+
+    if result_path.is_file():
+        try:
+            data = json.loads(result_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            return (None, "error", f"Failed to parse worker JSON: {exc}")
+        if isinstance(data, dict):
+            return (data, "", "")
+
+    raw_err = (stderr or stdout).strip()
+    return (
+        None,
+        "runtime",
+        f"Verification worker crashed (rc={proc.returncode}): {raw_err[-600:]}",
+    )
+
+
+def verify_kernel(
+    *,
+    task_path: str | Path,
+    kernel_code: str,
+    seeds: Sequence[int] = DEFAULT_SEEDS,
+    atol: float | None = None,
+    rtol: float | None = None,
+    warmup: int = 10,
+    repeat: int = 50,
+    benchmark: bool = True,
+    timeout_s: float = 120.0,
+) -> VerificationResult:
+    """Verify candidate Triton `ModelNew` via AST checks and isolated GPU worker."""
+    if not (task_file := Path(task_path).resolve()).is_file():
+        return VerificationResult(
+            passed=False, stage="error", error=f"Task file not found: {task_file}"
+        )
+
+    if ast_err := check_triton_code(kernel_code):
+        return VerificationResult(passed=False, stage="ast", error=ast_err)
+
+    with tempfile.TemporaryDirectory(prefix="nano_verify_") as tmp:
+        tmp_dir = Path(tmp)
+        cand_path = tmp_dir / "candidate.py"
+        cand_path.write_text(kernel_code, encoding="utf-8")
+        result_path = tmp_dir / "result.json"
+
+        worker_args = [
+            "--mode",
+            "verify",
+            "--task",
+            str(task_file),
+            "--kernel",
+            str(cand_path),
+            "--seeds",
+            ",".join(str(s) for s in seeds),
+            "--warmup",
+            str(warmup),
+            "--repeat",
+            str(repeat),
+        ]
+        if atol is not None:
+            worker_args.extend(["--atol", str(atol)])
+        if rtol is not None:
+            worker_args.extend(["--rtol", str(rtol)])
+        if not benchmark:
+            worker_args.append("--no-benchmark")
+
+        data, err_stage, err_msg = _run_worker(
+            worker_args,
+            result_path=result_path,
+            triton_cache_dir=tmp_dir / ".triton_cache",
+            timeout_s=timeout_s,
+        )
+        if data is None:
+            return VerificationResult(passed=False, stage=err_stage, error=err_msg)
+
+        return VerificationResult(
+            passed=bool(data.get("passed", False)),
+            stage=str(data.get("stage") or "error"),
+            error=str(data.get("error") or ""),
+            max_abs_diff=_opt_float(data.get("max_abs_diff")),
+            max_rel_diff=_opt_float(data.get("max_rel_diff")),
+            median_ms=_opt_float(data.get("median_ms")),
+        )
+
+
+def benchmark_baselines(
+    *,
+    task_path: str | Path,
+    seed: int = 0,
+    warmup: int = 10,
+    repeat: int = 50,
+    timeout_s: float = 180.0,
+) -> BaselineResult:
+    """Measure PyTorch Eager and `torch.compile` median latencies in a worker."""
+    if not (task_file := Path(task_path).resolve()).is_file():
+        return BaselineResult(error=f"Task file not found: {task_file}")
+
+    with tempfile.TemporaryDirectory(prefix="nano_base_") as tmp:
+        tmp_dir = Path(tmp)
+        result_path = tmp_dir / "baseline.json"
+        worker_args = [
+            "--mode",
+            "baseline",
+            "--task",
+            str(task_file),
+            "--seeds",
+            str(seed),
+            "--warmup",
+            str(warmup),
+            "--repeat",
+            str(repeat),
+        ]
+        data, _err_stage, err_msg = _run_worker(
+            worker_args,
+            result_path=result_path,
+            triton_cache_dir=tmp_dir / ".triton_cache",
+            timeout_s=timeout_s,
+        )
+        if data is None:
+            return BaselineResult(error=err_msg)
+
+        return BaselineResult(
+            eager_ms=_opt_float(data.get("eager_ms")),
+            compile_ms=_opt_float(data.get("compile_ms")),
+            error=str(data.get("error") or ""),
+            compile_error=str(data.get("compile_error") or ""),
+        )
+
+
+def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Verify and benchmark a Triton ModelNew or measure baselines."
+    )
+    parser.add_argument(
+        "--task", type=Path, required=True, help="Path to KernelBench task file"
+    )
+    parser.add_argument(
+        "--kernel",
+        type=Path,
+        default=None,
+        help="Optional candidate ModelNew file (omit to benchmark baselines only)",
+    )
+    parser.add_argument("--warmup", type=int, default=10, help="Warmup iterations")
+    parser.add_argument("--repeat", type=int, default=50, help="Timed iterations")
+    return parser.parse_args(argv)
+
+
+def _main(argv: Sequence[str] | None = None) -> int:
+    ns = _parse_args(argv)
+    if ns.kernel is None:
+        base = benchmark_baselines(
+            task_path=ns.task, warmup=ns.warmup, repeat=ns.repeat
+        )
+        if not base.ok:
+            print(f"Baseline failed: {base.error}", file=sys.stderr)
+            return 1
+        compile_str = (
+            f"{base.compile_ms:.3f} ms"
+            if base.compile_ms is not None
+            else f"unavailable ({base.compile_error})"
+        )
+        print(f"Eager: {base.eager_ms:.3f} ms | torch.compile: {compile_str}")
+        return 0
+
+    code = ns.kernel.read_text(encoding="utf-8")
+    res = verify_kernel(
+        task_path=ns.task, kernel_code=code, warmup=ns.warmup, repeat=ns.repeat
+    )
+    if not res.passed:
+        print(f"FAILED [{res.stage}]: {res.error}", file=sys.stderr)
+        return 1
+    ms_str = f"{res.median_ms:.3f} ms" if res.median_ms is not None else "n/a"
+    print(
+        f"PASSED | median={ms_str} | "
+        f"max_abs_diff={res.max_abs_diff:.6g} | max_rel_diff={res.max_rel_diff:.6g}"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_main())

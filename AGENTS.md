@@ -18,6 +18,9 @@ Treat core parts and paths of the code much more carefully than others. Changes 
 - `nano_kernel_agent/profiling/metric_schema.py`: Single source of truth for NCU metric definitions (`MetricSpec`) and Roofline thresholds.
 - `nano_kernel_agent/profiling/profiler.py`: NVTX-scoped Nsight Compute (NCU) raw-CSV profiler and SOL Roofline analyzer.
 - `nano_kernel_agent/profiling/profiler_worker.py`: Standalone GPU subprocess worker invoked under NCU (warmup, L2 flush, NVTX range).
+- `nano_kernel_agent/verification/ast_checker.py`: Static AST contract and anti-reward-hacking checker for Triton `ModelNew` candidates.
+- `nano_kernel_agent/verification/verifier.py`: Subprocess-isolated candidate verifier and Eager/`torch.compile` baseline benchmarker.
+- `nano_kernel_agent/verification/verifier_worker.py`: Standalone GPU subprocess worker for multi-seed correctness checks and L2-flushed CUDA timing.
 
 ### Bug Fixes
 
