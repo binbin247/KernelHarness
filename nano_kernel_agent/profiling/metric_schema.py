@@ -30,12 +30,30 @@ NCU_DETAIL_GROUPS: tuple[tuple[str, tuple[MetricSpec, ...]], ...] = (
         "Memory & Cache",
         (
             MetricSpec(
-                "dram__throughput.avg.pct_of_peak_sustained_elapsed", "DRAM SOL", "%"
+                "dram__throughput.avg.pct_of_peak_sustained_elapsed",
+                "DRAM SOL",
+                "%",
             ),
-            MetricSpec("dram__bytes_read.sum", "DRAM Read", "MiB"),
-            MetricSpec("dram__bytes_write.sum", "DRAM Write", "MiB"),
-            MetricSpec("l1tex__t_sector_hit_rate.pct", "L1 Hit", "%"),
-            MetricSpec("lts__t_sector_hit_rate.pct", "L2 Hit", "%"),
+            MetricSpec(
+                "dram__bytes_read.sum",
+                "DRAM Read",
+                "MiB",
+            ),
+            MetricSpec(
+                "dram__bytes_write.sum",
+                "DRAM Write",
+                "MiB",
+            ),
+            MetricSpec(
+                "l1tex__t_sector_hit_rate.pct",
+                "L1 Hit",
+                "%",
+            ),
+            MetricSpec(
+                "lts__t_sector_hit_rate.pct",
+                "L2 Hit",
+                "%",
+            ),
             MetricSpec(
                 "smsp__sass_average_data_bytes_per_sector_mem_global_op_ld.pct",
                 "Global Load Coalescing",
@@ -47,12 +65,30 @@ NCU_DETAIL_GROUPS: tuple[tuple[str, tuple[MetricSpec, ...]], ...] = (
         "Occupancy & Launch Limits",
         (
             MetricSpec(
-                "sm__warps_active.avg.pct_of_peak_sustained_active", "Active Warps", "%"
+                "sm__warps_active.avg.pct_of_peak_sustained_active",
+                "Active Warps",
+                "%",
             ),
-            MetricSpec("launch__registers_per_thread", "Regs/Thread"),
-            MetricSpec("launch__shared_mem_per_block_allocated", "SMEM/Block", "KB"),
-            MetricSpec("launch__occupancy_limit_registers", "Reg Limit", "blocks/SM"),
-            MetricSpec("launch__occupancy_limit_shared_mem", "SMEM Limit", "blocks/SM"),
+            MetricSpec(
+                "launch__registers_per_thread",
+                "Regs/Thread",
+                "",
+            ),
+            MetricSpec(
+                "launch__shared_mem_per_block_allocated",
+                "SMEM/Block",
+                "KB",
+            ),
+            MetricSpec(
+                "launch__occupancy_limit_registers",
+                "Reg Limit",
+                "blocks/SM",
+            ),
+            MetricSpec(
+                "launch__occupancy_limit_shared_mem",
+                "SMEM Limit",
+                "blocks/SM",
+            ),
         ),
     ),
     (

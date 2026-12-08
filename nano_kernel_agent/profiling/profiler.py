@@ -19,7 +19,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from nano_kernel_agent.metric_schema import (
+from nano_kernel_agent.profiling.metric_schema import (
     COMPUTE_SOL_KEY,
     CYCLES_KEY,
     MEMORY_SOL_KEY,
@@ -30,7 +30,7 @@ from nano_kernel_agent.metric_schema import (
     TENSOR_CORE_THRESHOLD,
     UNDERUTILIZED_THRESHOLD,
 )
-from nano_kernel_agent.profiler_worker import NVTX_RANGE_NAME
+from nano_kernel_agent.profiling.profiler_worker import NVTX_RANGE_NAME
 
 DEFAULT_CSV_DIR = Path("runs") / "ncu"
 _ROUND_RE = re.compile(r"_round_(\d+)\.csv$")
@@ -317,7 +317,7 @@ def profile_kernel(
         env = os.environ.copy()
         env["TRITON_CACHE_DIR"] = str(tmp_dir / ".triton_cache")
         env["PYTHONPATH"] = os.pathsep.join(
-            [str(Path(__file__).resolve().parent.parent), *sys.path]
+            [str(Path(__file__).resolve().parents[2]), *sys.path]
         )
         cmd = [
             resolved_ncu,
@@ -335,7 +335,7 @@ def profile_kernel(
             f"--metrics={','.join(NCU_METRIC_KEYS)}",
             sys.executable,
             "-m",
-            "nano_kernel_agent.profiler_worker",
+            "nano_kernel_agent.profiling.profiler_worker",
             *worker_args,
         ]
         if err := _run_ncu_command(cmd, env, timeout_s):

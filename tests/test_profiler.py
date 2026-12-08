@@ -8,14 +8,14 @@ from pathlib import Path
 
 import pytest
 
-from nano_kernel_agent import profiler
-from nano_kernel_agent.metric_schema import (
+from nano_kernel_agent.profiling import profiler
+from nano_kernel_agent.profiling.metric_schema import (
     COMPUTE_SOL_KEY,
     CYCLES_KEY,
     MEMORY_SOL_KEY,
     TENSOR_CORE_KEY,
 )
-from nano_kernel_agent.profiler import (
+from nano_kernel_agent.profiling.profiler import (
     ProfileResult,
     classify_bottleneck,
     extract_triton_kernel_names,
