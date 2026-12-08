@@ -1,4 +1,4 @@
-"""Unit and opt-in GPU tests for nano_kernel_agent.verification."""
+"""Unit and opt-in GPU tests for nano_kernel_agent.evaluation."""
 
 from __future__ import annotations
 
@@ -9,12 +9,12 @@ from pathlib import Path
 
 import pytest
 
-from nano_kernel_agent.verification import (
+from nano_kernel_agent.evaluation import (
     BaselineResult,
-    VerificationResult,
+    EvaluationResult,
     benchmark_baselines,
     check_triton_code,
-    verify_kernel,
+    evaluate_kernel,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -250,13 +250,13 @@ def test_ast_checker_rejects_invalid_and_cheating_code(
     assert expected_fragment in err, f"{label}: {err!r}"
 
 
-def test_verify_kernel_short_circuits_and_handles_worker_failures(
+def test_evaluate_kernel_short_circuits_and_handles_worker_failures(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     task_file = tmp_path / "dummy_task.py"
     task_file.write_text("pass\n", encoding="utf-8")
 
-    missing = verify_kernel(task_path=tmp_path / "missing.py", kernel_code="pass")
+    missing = evaluate_kernel(task_path=tmp_path / "missing.py", kernel_code="pass")
     assert not missing.passed and missing.stage == "error"
 
     base_missing = benchmark_baselines(task_path=tmp_path / "missing.py")
@@ -267,7 +267,7 @@ def test_verify_kernel_short_circuits_and_handles_worker_failures(
         raise AssertionError("Popen should not be called when AST check fails")
 
     monkeypatch.setattr(subprocess, "Popen", fail_popen)
-    ast_fail = verify_kernel(task_path=task_file, kernel_code="def broken(:\n")
+    ast_fail = evaluate_kernel(task_path=task_file, kernel_code="def broken(:\n")
     assert not ast_fail.passed and ast_fail.stage == "ast"
 
     # Worker timeout must kill process group
@@ -289,13 +289,13 @@ def test_verify_kernel_short_circuits_and_handles_worker_failures(
     monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: FakeTimeoutProc())
     monkeypatch.setattr(os, "getpgid", lambda pid: pid)
     monkeypatch.setattr(os, "killpg", lambda pgid, _sig: killed.append(pgid))
-    timeout_res = verify_kernel(
+    timeout_res = evaluate_kernel(
         task_path=task_file, kernel_code=VALID_GEMM_EPILOGUE, timeout_s=3.0
     )
-    assert timeout_res == VerificationResult(
+    assert timeout_res == EvaluationResult(
         passed=False,
         stage="timeout",
-        error="Verification worker timed out after 3s",
+        error="Evaluation worker timed out after 3s",
     )
     assert killed == [777]
 
@@ -308,15 +308,15 @@ def test_verify_kernel_short_circuits_and_handles_worker_failures(
             return ("", "CUDA error: illegal memory access")
 
     monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: FakeCrashProc())
-    crash_res = verify_kernel(task_path=task_file, kernel_code=VALID_GEMM_EPILOGUE)
+    crash_res = evaluate_kernel(task_path=task_file, kernel_code=VALID_GEMM_EPILOGUE)
     assert not crash_res.passed and crash_res.stage == "runtime"
     assert "illegal memory access" in crash_res.error
 
-    # Successful JSON round-trip for both verify_kernel and benchmark_baselines
+    # Successful JSON round-trip for both evaluate_kernel and benchmark_baselines
     def fake_ok_popen(cmd: list[str], **_kw: object) -> object:
         out_path = Path(cmd[cmd.index("--result-json") + 1])
         mode = cmd[cmd.index("--mode") + 1]
-        if mode == "verify":
+        if mode == "evaluate":
             payload = {
                 "passed": True,
                 "stage": "passed",
@@ -344,8 +344,8 @@ def test_verify_kernel_short_circuits_and_handles_worker_failures(
         return DoneProc()
 
     monkeypatch.setattr(subprocess, "Popen", fake_ok_popen)
-    ok_res = verify_kernel(task_path=task_file, kernel_code=VALID_GEMM_EPILOGUE)
-    assert ok_res == VerificationResult(
+    ok_res = evaluate_kernel(task_path=task_file, kernel_code=VALID_GEMM_EPILOGUE)
+    assert ok_res == EvaluationResult(
         passed=True,
         stage="passed",
         error="",
@@ -358,7 +358,7 @@ def test_verify_kernel_short_circuits_and_handles_worker_failures(
 
 
 @pytest.mark.gpu
-def test_verify_kernel_and_baselines_live_gpu_smoke() -> None:
+def test_evaluate_kernel_and_baselines_live_gpu_smoke() -> None:
     """End-to-end GPU test verifying fixture, error stages, and baselines."""
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available():
@@ -370,7 +370,7 @@ def test_verify_kernel_and_baselines_live_gpu_smoke() -> None:
     ).read_text(encoding="utf-8")
 
     # 1. Valid Triton fixture must pass multi-seed correctness and benchmark
-    res = verify_kernel(
+    res = evaluate_kernel(
         task_path=task_file,
         kernel_code=fixture_code,
         seeds=(0, 1, 2),
@@ -387,7 +387,7 @@ def test_verify_kernel_and_baselines_live_gpu_smoke() -> None:
         "tl.store(out_ptr + offset, out, mask=mask)",
         "tl.store(out_ptr + offset, out * 0.0, mask=mask)",
     )
-    wrong_res = verify_kernel(
+    wrong_res = evaluate_kernel(
         task_path=task_file,
         kernel_code=wrong_code,
         seeds=(0,),
@@ -401,7 +401,7 @@ def test_verify_kernel_and_baselines_live_gpu_smoke() -> None:
         "self.weight = nn.Parameter(torch.randn(hidden_size, dtype=torch.bfloat16))",
         "self.w = nn.Parameter(torch.randn(hidden_size, dtype=torch.bfloat16))",
     ).replace("self.weight", "self.w")
-    bad_init_res = verify_kernel(
+    bad_init_res = evaluate_kernel(
         task_path=task_file,
         kernel_code=bad_init_code,
         seeds=(0,),

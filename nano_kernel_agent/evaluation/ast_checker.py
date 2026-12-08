@@ -290,7 +290,7 @@ class _AntiCheatVisitor(ast.NodeVisitor):
         if len(raw_chain) == 1 and raw_chain[0] in BANNED_BUILTINS:
             self.violations.append(f"Forbidden builtin call: `{display}(...)`")
             return
-        if raw_chain == ["sys", "_getframe"]:
+        if raw_chain[-1] == "_getframe":
             self.violations.append(f"Forbidden frame inspection API: `{display}(...)`")
             return
 

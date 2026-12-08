@@ -1,4 +1,4 @@
-"""Subprocess-isolated Triton kernel verifier and CUDA latency benchmarker."""
+"""Subprocess-isolated Triton kernel evaluator and CUDA latency benchmarker."""
 
 from __future__ import annotations
 
@@ -13,15 +13,14 @@ import tempfile
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
 
-from nano_kernel_agent.verification.ast_checker import check_triton_code
+from nano_kernel_agent.evaluation.ast_checker import check_triton_code
 
 DEFAULT_SEEDS: tuple[int, ...] = (0, 1, 2)
 
 
 @dataclass(frozen=True, slots=True)
-class VerificationResult:
+class EvaluationResult:
     """Outcome of AST anti-cheat, multi-seed correctness, and optional benchmarking."""
 
     passed: bool
@@ -46,8 +45,10 @@ class BaselineResult:
         return self.eager_ms is not None
 
 
-def _opt_float(value: Any) -> float | None:
-    return float(value) if isinstance(value, (int, float)) else None
+def _opt_float(value: object) -> float | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value)
+    return None
 
 
 def _run_worker(
@@ -56,8 +57,8 @@ def _run_worker(
     result_path: Path,
     triton_cache_dir: Path,
     timeout_s: float,
-) -> tuple[dict[str, Any] | None, str, str]:
-    """Execute verifier_worker in its own process group.
+) -> tuple[dict[str, object] | None, str, str]:
+    """Execute evaluator_worker in its own process group.
 
     Returns `(payload, error_stage, error_message)`.
     """
@@ -69,7 +70,7 @@ def _run_worker(
     cmd = [
         sys.executable,
         "-m",
-        "nano_kernel_agent.verification.verifier_worker",
+        "nano_kernel_agent.evaluation.evaluator_worker",
         *worker_args,
         "--result-json",
         str(result_path),
@@ -91,7 +92,7 @@ def _run_worker(
         return (
             None,
             "timeout",
-            f"Verification worker timed out after {timeout_s:.0f}s",
+            f"Evaluation worker timed out after {timeout_s:.0f}s",
         )
 
     if result_path.is_file():
@@ -106,11 +107,11 @@ def _run_worker(
     return (
         None,
         "runtime",
-        f"Verification worker crashed (rc={proc.returncode}): {raw_err[-600:]}",
+        f"Evaluation worker crashed (rc={proc.returncode}): {raw_err[-600:]}",
     )
 
 
-def verify_kernel(
+def evaluate_kernel(
     *,
     task_path: str | Path,
     kernel_code: str,
@@ -121,17 +122,17 @@ def verify_kernel(
     repeat: int = 50,
     benchmark: bool = True,
     timeout_s: float = 120.0,
-) -> VerificationResult:
-    """Verify candidate Triton `ModelNew` via AST checks and isolated GPU worker."""
+) -> EvaluationResult:
+    """Evaluate candidate Triton `ModelNew` via AST checks and isolated GPU worker."""
     if not (task_file := Path(task_path).resolve()).is_file():
-        return VerificationResult(
+        return EvaluationResult(
             passed=False, stage="error", error=f"Task file not found: {task_file}"
         )
 
     if ast_err := check_triton_code(kernel_code):
-        return VerificationResult(passed=False, stage="ast", error=ast_err)
+        return EvaluationResult(passed=False, stage="ast", error=ast_err)
 
-    with tempfile.TemporaryDirectory(prefix="nano_verify_") as tmp:
+    with tempfile.TemporaryDirectory(prefix="nano_eval_") as tmp:
         tmp_dir = Path(tmp)
         cand_path = tmp_dir / "candidate.py"
         cand_path.write_text(kernel_code, encoding="utf-8")
@@ -139,7 +140,7 @@ def verify_kernel(
 
         worker_args = [
             "--mode",
-            "verify",
+            "evaluate",
             "--task",
             str(task_file),
             "--kernel",
@@ -165,9 +166,9 @@ def verify_kernel(
             timeout_s=timeout_s,
         )
         if data is None:
-            return VerificationResult(passed=False, stage=err_stage, error=err_msg)
+            return EvaluationResult(passed=False, stage=err_stage, error=err_msg)
 
-        return VerificationResult(
+        return EvaluationResult(
             passed=bool(data.get("passed", False)),
             stage=str(data.get("stage") or "error"),
             error=str(data.get("error") or ""),
@@ -223,7 +224,7 @@ def benchmark_baselines(
 
 def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Verify and benchmark a Triton ModelNew or measure baselines."
+        description="Evaluate and benchmark a Triton ModelNew or measure baselines."
     )
     parser.add_argument(
         "--task", type=Path, required=True, help="Path to KernelBench task file"
@@ -257,17 +258,16 @@ def _main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     code = ns.kernel.read_text(encoding="utf-8")
-    res = verify_kernel(
+    res = evaluate_kernel(
         task_path=ns.task, kernel_code=code, warmup=ns.warmup, repeat=ns.repeat
     )
     if not res.passed:
         print(f"FAILED [{res.stage}]: {res.error}", file=sys.stderr)
         return 1
     ms_str = f"{res.median_ms:.3f} ms" if res.median_ms is not None else "n/a"
-    print(
-        f"PASSED | median={ms_str} | "
-        f"max_abs_diff={res.max_abs_diff:.6g} | max_rel_diff={res.max_rel_diff:.6g}"
-    )
+    abs_str = f"{res.max_abs_diff:.6g}" if res.max_abs_diff is not None else "n/a"
+    rel_str = f"{res.max_rel_diff:.6g}" if res.max_rel_diff is not None else "n/a"
+    print(f"PASSED | median={ms_str} | max_abs_diff={abs_str} | max_rel_diff={rel_str}")
     return 0
 
 

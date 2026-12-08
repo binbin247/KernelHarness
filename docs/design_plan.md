@@ -85,11 +85,11 @@ nano_kernel_agent/
 ├── nano_kernel_agent/          # 核心包（6 个文件，~700–800 行）
 │   ├── __init__.py
 │   ├── gpu_specs.py            # 动态 GPU 探测 + 轻量静态规格补充表（L40S/H800/H100/A100/4090/3090）+ 架构 Playbook
-│   ├── verification/           # AST 反作弊 + 隔离验证与基准测速子包
-│   │   ├── __init__.py         # 统一导出 check_triton_code / verify_kernel / benchmark_baselines
+│   ├── evaluation/             # AST 反作弊 + 隔离评测与基准测速子包
+│   │   ├── __init__.py         # 统一导出 check_triton_code / evaluate_kernel / benchmark_baselines
 │   │   ├── ast_checker.py      # 静态 AST 契约与反作弊检查（放行 __init__ 权重容器，封禁 forward 偷调 PyTorch）
-│   │   ├── verifier.py         # 父进程验证与 Eager/torch.compile 基线测速调度器（超时强杀进程组）
-│   │   └── verifier_worker.py  # 独立 GPU 子进程 worker（多 Seed 精度校验 + 动态刷 L2 CUDA Event 测速）
+│   │   ├── evaluator.py        # 父进程评测与 Eager/torch.compile 基线测速调度器（超时强杀进程组）
+│   │   └── evaluator_worker.py # 独立 GPU 子进程 worker（多 Seed 精度校验 + 动态刷 L2 CUDA Event 测速）
 │   ├── profiling/              # NCU 性能剖析子包
 │   │   ├── __init__.py         # 统一导出 profile_kernel / KernelProfile / ProfileResult
 │   │   ├── metric_schema.py    # NCU 18 指标 Schema（MetricSpec）与 Roofline 阈值单源定义
@@ -117,7 +117,7 @@ nano_kernel_agent/
 LLM 生成的候选 Triton 文件对应遵循 KernelBench 的 `ModelNew` 契约（或由评测器同步 `state_dict()` 权重）：
 - `class ModelNew(nn.Module)`：与 `Model` 保持相同的 `__init__` 参数、权重命名与 `forward` 语义，核心计算全部在 `@triton.jit` 内核中完成（AST 防作弊允许 `nn.Module` / `nn.Parameter` 壳子，仍禁止 `nn.Linear` / `F.*` / `torch.matmul` 等 PyTorch 计算回退）。
 
-### 2. `verification/`：三道防线规范
+### 2. `evaluation/`：三道防线规范
 每次评测严格按顺序过三关，执行阶段运行在独立 `spawn` 子进程中（默认超时 60s，超时强杀进程树）：
 1. **Gate 1 — AST 静态防作弊**（父进程执行）：
    - 必须存在 `@triton.jit` 装饰函数；
