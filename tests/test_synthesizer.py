@@ -85,7 +85,7 @@ class FakeLlm:
         return LlmResponse(text=item, usage=LlmUsage(10, 5, 15))
 
 
-def test_synthesize_passes_on_first_attempt(
+def test_synthesize_passes_on_first_attempt_without_writing_files(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     task_file = tmp_path / "vec_scale.py"
@@ -113,17 +113,19 @@ def test_synthesize_passes_on_first_attempt(
     )
 
     assert res.passed
+    assert res.output_dir is None
     assert res.eval_result.median_ms == pytest.approx(0.42)
     assert len(res.attempts) == 1 and len(seen) == 1
     assert "Sample task: vector scale." in llm.prompts[0][1]
     assert "NVIDIA L40S" in llm.prompts[0][1]
 
 
-def test_synthesize_repairs_across_rounds_without_duplicating_latest_error(
+def test_synthesize_repairs_across_rounds_and_archives_attempts_and_best(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     task_file = tmp_path / "vec_scale.py"
     task_file.write_text(SAMPLE_TASK, encoding="utf-8")
+    out_dir = tmp_path / "archive"
 
     bad_v0 = GOOD_CODE.replace("_scale_kernel", "_v0_kernel")
     bad_v1 = GOOD_CODE.replace("_scale_kernel", "_v1_kernel")
@@ -158,10 +160,17 @@ def test_synthesize_repairs_across_rounds_without_duplicating_latest_error(
         llm=llm,  # type: ignore[arg-type]
         gpu_profile=_fake_gpu(),
         config=SynthesisConfig(max_repair_rounds=5),
+        output_dir=out_dir,
     )
 
-    assert res.passed
+    assert res.passed and res.output_dir == out_dir.resolve()
     assert [a.attempt for a in res.attempts] == [0, 1, 2]
+    assert "_v0_kernel" in (out_dir / "attempt_00.py").read_text(encoding="utf-8")
+    assert "_v1_kernel" in (out_dir / "attempt_01.py").read_text(encoding="utf-8")
+    assert "_scale_kernel" in (out_dir / "attempt_02.py").read_text(encoding="utf-8")
+    assert (out_dir / "best.py").read_text(encoding="utf-8") == (
+        out_dir / "attempt_02.py"
+    ).read_text(encoding="utf-8")
 
     # Attempt 1 prompt: latest error is attempt 0; Recent Prior Failures absent
     repair1_prompt = llm.prompts[1][1]
@@ -177,7 +186,7 @@ def test_synthesize_repairs_across_rounds_without_duplicating_latest_error(
     assert "attempt 0 [ast]: Forbidden F.relu" in repair2_prompt
 
 
-def test_synthesize_handles_extract_failure_llm_error_and_exhaustion(
+def test_synthesize_handles_extract_failure_llm_error_and_failed_archive(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     task_file = tmp_path / "vec_scale.py"
@@ -210,7 +219,8 @@ def test_synthesize_handles_extract_failure_llm_error_and_exhaustion(
     assert not res_err.passed and res_err.eval_result.stage == "llm"
     assert "gateway 502" in res_err.eval_result.error
 
-    # Exhausting max_repair_rounds returns passed=False with all attempts
+    # Exhausting max_repair_rounds archives failed attempts without writing best.py
+    fail_dir = tmp_path / "failed_run"
     llm_exhaust = FakeLlm([f"```python\n{GOOD_CODE}\n```"] * 3)
     monkeypatch.setattr(
         synthesizer,
@@ -224,10 +234,15 @@ def test_synthesize_handles_extract_failure_llm_error_and_exhaustion(
         llm=llm_exhaust,  # type: ignore[arg-type]
         gpu_profile=_fake_gpu(),
         config=SynthesisConfig(max_repair_rounds=2),
+        output_dir=fail_dir,
     )
     assert not res_exhaust.passed
     assert len(res_exhaust.attempts) == 3
     assert res_exhaust.eval_result.stage == "correctness"
+    assert (fail_dir / "attempt_00.py").is_file()
+    assert (fail_dir / "attempt_01.py").is_file()
+    assert (fail_dir / "attempt_02.py").is_file()
+    assert not (fail_dir / "best.py").exists()
 
     with pytest.raises(FileNotFoundError):
         synthesize_kernel(
@@ -239,12 +254,12 @@ def test_synthesize_handles_extract_failure_llm_error_and_exhaustion(
         SynthesisConfig(max_repair_rounds=-1)
 
 
-def test_synthesizer_cli_writes_output_file(
+def test_synthesizer_cli_archives_only_when_out_passed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     task_file = tmp_path / "vec_scale.py"
     task_file.write_text(SAMPLE_TASK, encoding="utf-8")
-    out_file = tmp_path / "out" / "kernel.py"
+    out_root = tmp_path / "synthesized"
 
     monkeypatch.setattr(synthesizer.LlmConfig, "from_env", lambda: object())
     monkeypatch.setattr(
@@ -259,7 +274,19 @@ def test_synthesizer_cli_writes_output_file(
         lambda **_kw: EvaluationResult(passed=True, stage="passed", median_ms=0.8),
     )
 
-    rc = synthesizer._main(["--task", str(task_file), "--out", str(out_file)])
-    assert rc == 0
-    assert out_file.is_file()
-    assert "class ModelNew" in out_file.read_text(encoding="utf-8")
+    # Without --out: nothing written to out_root
+    assert synthesizer._main(["--task", str(task_file)]) == 0
+    assert not out_root.exists()
+
+    # With --out <root>: archives attempt_00.py and best.py in timestamped subdir
+    assert synthesizer._main(["--task", str(task_file), "--out", str(out_root)]) == 0
+    run_dirs = list(out_root.glob("vec_scale_*"))
+    assert len(run_dirs) == 1
+    assert (run_dirs[0] / "attempt_00.py").is_file()
+    assert (run_dirs[0] / "best.py").is_file()
+
+    # Bare --out uses DEFAULT_OUTPUT_ROOT (redirected via monkeypatch to tmp_path)
+    default_root = tmp_path / "default_runs"
+    monkeypatch.setattr(synthesizer, "DEFAULT_OUTPUT_ROOT", default_root)
+    assert synthesizer._main(["--task", str(task_file), "--out"]) == 0
+    assert len(list(default_root.glob("vec_scale_*"))) == 1

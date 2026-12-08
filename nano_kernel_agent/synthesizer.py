@@ -7,6 +7,7 @@ import ast
 import sys
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 
 from nano_kernel_agent.evaluation import (
@@ -22,6 +23,7 @@ from nano_kernel_agent.prompts import (
 )
 
 DEFAULT_SEEDS: tuple[int, ...] = (0, 1, 2)
+DEFAULT_OUTPUT_ROOT = Path("runs") / "synthesized"
 _MAX_ERROR_CHARS = 3000
 _MAX_PRIOR_ERRORS = 4
 
@@ -60,6 +62,13 @@ class SynthesisResult:
     code: str
     eval_result: EvaluationResult
     attempts: tuple[AttemptRecord, ...]
+    output_dir: Path | None = None
+
+
+def make_run_dir(task_name: str, root: Path = DEFAULT_OUTPUT_ROOT) -> Path:
+    """Build a timestamped per-run archive directory `<root>/<task>_<timestamp>`."""
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    return (root / f"{task_name}_{ts}").resolve()
 
 
 def _extract_task_description(source: str) -> str:
@@ -82,12 +91,17 @@ def _summarize_error(attempt: int, res: EvaluationResult) -> str:
     return f"attempt {attempt} [{res.stage}]: {tail[:200]}"
 
 
+def _save_code(path: Path, code: str) -> None:
+    path.write_text(code.rstrip() + "\n", encoding="utf-8")
+
+
 def synthesize_kernel(
     *,
     task_path: str | Path,
     llm: LlmClient,
     gpu_profile: GpuProfile | None = None,
     config: SynthesisConfig | None = None,
+    output_dir: str | Path | None = None,
     on_attempt: Callable[[AttemptRecord], None] | None = None,
 ) -> SynthesisResult:
     """Synthesize a verified pure-Triton `ModelNew` from a KernelBench task."""
@@ -101,6 +115,11 @@ def synthesize_kernel(
     task_description = _extract_task_description(ref_source)
     gpu_prompt = profile.to_prompt()
     system_prompt = render_prompt("system")
+
+    run_dir: Path | None = None
+    if output_dir is not None:
+        run_dir = Path(output_dir).resolve()
+        run_dir.mkdir(parents=True, exist_ok=True)
 
     attempts: list[AttemptRecord] = []
     prior_errors: list[str] = []
@@ -143,6 +162,7 @@ def synthesize_kernel(
                 code=last_code,
                 eval_result=eval_res,
                 attempts=tuple(attempts),
+                output_dir=run_dir,
             )
 
         try:
@@ -158,6 +178,9 @@ def synthesize_kernel(
             last_error_feedback = _format_error_feedback(eval_res)
             last_summary = _summarize_error(attempt, eval_res)
             continue
+
+        if run_dir is not None:
+            _save_code(run_dir / f"attempt_{attempt:02d}.py", code)
 
         eval_res = evaluate_kernel(
             task_path=task_file,
@@ -175,11 +198,14 @@ def synthesize_kernel(
             on_attempt(rec)
 
         if eval_res.passed:
+            if run_dir is not None:
+                _save_code(run_dir / "best.py", code)
             return SynthesisResult(
                 passed=True,
                 code=code,
                 eval_result=eval_res,
                 attempts=tuple(attempts),
+                output_dir=run_dir,
             )
 
         if last_summary:
@@ -193,6 +219,7 @@ def synthesize_kernel(
         code=last_code,
         eval_result=attempts[-1].eval_result,
         attempts=tuple(attempts),
+        output_dir=run_dir,
     )
 
 
@@ -231,9 +258,14 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--repeat", type=int, default=50, help="Benchmark timed runs")
     parser.add_argument(
         "--out",
-        type=Path,
+        nargs="?",
+        const=DEFAULT_OUTPUT_ROOT,
         default=None,
-        help="Optional output path to save the synthesized Triton kernel",
+        type=Path,
+        help=(
+            "Archive attempt_*.py and best.py into <dir>/<task>_<timestamp>/ "
+            "(pass bare `--out` to use runs/synthesized/)"
+        ),
     )
     return parser.parse_args(argv)
 
@@ -251,14 +283,19 @@ def _main(argv: Sequence[str] | None = None) -> int:
         eval_warmup=ns.warmup,
         eval_repeat=ns.repeat,
     )
+    run_dir = make_run_dir(ns.task.stem, ns.out) if ns.out is not None else None
     result = synthesize_kernel(
         task_path=ns.task,
         llm=llm,
         gpu_profile=gpu,
         config=cfg,
+        output_dir=run_dir,
         on_attempt=_print_attempt,
     )
     print(f"LLM usage: {llm.total_usage}", flush=True)
+
+    if result.output_dir is not None:
+        print(f"Saved synthesis archive: {result.output_dir}", flush=True)
 
     if not result.passed:
         print(
@@ -267,12 +304,6 @@ def _main(argv: Sequence[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 1
-
-    if ns.out is not None:
-        out_path = ns.out.resolve()
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(result.code + "\n", encoding="utf-8")
-        print(f"Saved synthesized kernel: {out_path}", flush=True)
     return 0
 
 
