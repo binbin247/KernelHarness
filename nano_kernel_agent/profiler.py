@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import ast
 import contextlib
 import csv
@@ -87,8 +88,17 @@ NCU_METRIC_KEYS: tuple[str, ...] = (
     *(key for _, items in NCU_DETAIL_GROUPS for key, _, _ in items),
 )
 
-_DEFAULT_NCU_PATHS = ("/usr/local/cuda-12.9/bin/ncu", "/usr/local/cuda/bin/ncu")
 _PERM_MARKERS = ("ERR_NVGPUCTRPERM", "profiling permissions", "requires root")
+
+
+def _format_metric(value: float, unit: str) -> str:
+    if unit == "MiB":
+        return f"{value / (1024**2):.2f} MiB"
+    if unit == "KB":
+        return f"{value / 1024:.1f} KB"
+    if unit == "%":
+        return f"{value:.1f}%"
+    return f"{value:g} {unit}".rstrip()
 
 
 @dataclass(frozen=True, slots=True)
@@ -159,16 +169,6 @@ class ProfileResult:
         return f"NCU profiling unavailable: {self.error or 'unknown error'}"
 
 
-def _format_metric(value: float, unit: str) -> str:
-    if unit == "MiB":
-        return f"{value / (1024**2):.2f} MiB"
-    if unit == "KB":
-        return f"{value / 1024:.1f} KB"
-    if unit == "%":
-        return f"{value:.1f}%"
-    return f"{value:g} {unit}".rstrip()
-
-
 def _parse_float(raw: str | None) -> float | None:
     if not raw or not (cleaned := raw.strip().replace(",", "")):
         return None
@@ -234,20 +234,16 @@ def parse_ncu_raw_csv(
     if not rows:
         raise ValueError("NCU CSV contains no profiled kernel launches")
 
-    candidates = (
-        matched
-        if target_kernels
-        and (
-            matched := [
-                row
-                for row in rows
-                if any(
-                    name in (row.get("Kernel Name") or "") for name in target_kernels
-                )
-            ]
-        )
-        else rows
-    )
+    candidates = rows
+    if target_kernels:
+        matched = [
+            row
+            for row in rows
+            if any(name in (row.get("Kernel Name") or "") for name in target_kernels)
+        ]
+        if matched:
+            candidates = matched
+
     dominant = max(
         candidates, key=lambda row: _parse_float(row.get(CYCLES_KEY)) or -1.0
     )
@@ -259,13 +255,13 @@ def parse_ncu_raw_csv(
     compute_sol = metrics.get(COMPUTE_SOL_KEY, 0.0)
     memory_sol = metrics.get(MEMORY_SOL_KEY, 0.0)
     efficiency = max(compute_sol, memory_sol)
-    bottleneck = (
-        "unknown"
-        if COMPUTE_SOL_KEY not in metrics and MEMORY_SOL_KEY not in metrics
-        else classify_bottleneck(
+    if COMPUTE_SOL_KEY not in metrics and MEMORY_SOL_KEY not in metrics:
+        bottleneck = "unknown"
+    else:
+        bottleneck = classify_bottleneck(
             compute_sol, memory_sol, underutilized_threshold=underutilized_threshold
         )
-    )
+
     return KernelProfile(
         kernel_name=(dominant.get("Kernel Name") or "unknown").strip(),
         grid_size=(dominant.get("Grid Size") or "unknown").strip(),
@@ -285,9 +281,15 @@ def find_ncu_binary(explicit: str | None = None) -> str | None:
     """Locate the Nsight Compute CLI binary."""
     if explicit:
         return explicit if Path(explicit).is_file() else None
-    return shutil.which("ncu") or next(
-        (p for p in _DEFAULT_NCU_PATHS if Path(p).is_file()), None
-    )
+    if found := shutil.which("ncu"):
+        return found
+
+    default_cuda = Path("/usr/local/cuda/bin/ncu")
+    if default_cuda.is_file():
+        return str(default_cuda)
+
+    versioned = sorted(Path("/usr/local").glob("cuda*/bin/ncu"), reverse=True)
+    return next((str(p) for p in versioned if p.is_file()), None)
 
 
 def _import_module(path: Path, module_name: str) -> ModuleType:
@@ -343,6 +345,34 @@ def _run_worker(
     torch.cuda.synchronize()
 
 
+def _run_ncu_command(
+    cmd: list[str], env: dict[str, str], timeout_s: float
+) -> str | None:
+    """Run an NCU command in its own process group; return an error message or None."""
+    proc = subprocess.Popen(
+        cmd,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        proc.communicate()
+        return f"NCU timed out after {timeout_s:.0f}s"
+
+    if proc.returncode != 0:
+        raw_err = (stderr or stdout).strip()
+        if any(m.lower() in raw_err.lower() for m in _PERM_MARKERS):
+            return f"NCU permission denied (ERR_NVGPUCTRPERM): {raw_err[:300]}"
+        return f"NCU failed (rc={proc.returncode}): {raw_err[:400]}"
+    return None
+
+
 def profile_kernel(
     *,
     task_path: str | Path,
@@ -360,11 +390,11 @@ def profile_kernel(
     with tempfile.TemporaryDirectory(prefix="nano_ncu_") as tmp:
         tmp_dir = Path(tmp)
         csv_path = tmp_dir / "ncu_raw.csv"
-        worker_args = [str(task_file), str(warmup)]
+        worker_args = ["--worker", str(task_file), "--warmup", str(warmup)]
         if kernel_code is not None:
             cand_path = tmp_dir / "candidate.py"
             cand_path.write_text(kernel_code, encoding="utf-8")
-            worker_args.append(str(cand_path))
+            worker_args.extend(["--kernel", str(cand_path)])
 
         env = os.environ.copy()
         env["TRITON_CACHE_DIR"] = str(tmp_dir / ".triton_cache")
@@ -388,34 +418,10 @@ def profile_kernel(
             sys.executable,
             "-m",
             "nano_kernel_agent.profiler",
-            "--worker",
             *worker_args,
         ]
-        proc = subprocess.Popen(
-            cmd,
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            start_new_session=True,
-        )
-        try:
-            stdout, stderr = proc.communicate(timeout=timeout_s)
-        except subprocess.TimeoutExpired:
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-            proc.communicate()
-            return ProfileResult(error=f"NCU timed out after {timeout_s:.0f}s")
-
-        if proc.returncode != 0:
-            raw_err = (stderr or stdout).strip()
-            if any(m.lower() in raw_err.lower() for m in _PERM_MARKERS):
-                return ProfileResult(
-                    error=f"NCU permission denied (ERR_NVGPUCTRPERM): {raw_err[:300]}"
-                )
-            return ProfileResult(
-                error=f"NCU failed (rc={proc.returncode}): {raw_err[:400]}"
-            )
+        if err := _run_ncu_command(cmd, env, timeout_s):
+            return ProfileResult(error=err)
         if not csv_path.is_file():
             return ProfileResult(error="NCU exited 0 without creating CSV")
 
@@ -431,23 +437,27 @@ def profile_kernel(
 
 
 def _main(argv: Sequence[str] | None = None) -> int:
-    args = list(sys.argv[1:] if argv is None else argv)
-    if len(args) in (3, 4) and args[0] == "--worker":
-        cand = Path(args[3]) if len(args) == 4 else None
-        _run_worker(Path(args[1]), int(args[2]), cand)
-        return 0
-    if not args:
-        print(
-            "Usage: python -m nano_kernel_agent.profiler <task.py> [--kernel <cand.py>]"
-        )
-        return 2
-
-    kernel_code = (
-        Path(args[2]).read_text(encoding="utf-8")
-        if len(args) == 3 and args[1] == "--kernel"
-        else None
+    parser = argparse.ArgumentParser(
+        description="Profile a KernelBench task or candidate Triton ModelNew with NCU."
     )
-    result = profile_kernel(task_path=Path(args[0]), kernel_code=kernel_code)
+    parser.add_argument("task", type=Path, help="Path to KernelBench task file")
+    parser.add_argument(
+        "--kernel", type=Path, default=None, help="Optional candidate ModelNew file"
+    )
+    parser.add_argument(
+        "--warmup", type=int, default=3, help="Warmup iterations before profiling"
+    )
+    parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
+    ns = parser.parse_args(argv)
+
+    if ns.worker:
+        _run_worker(ns.task, ns.warmup, ns.kernel)
+        return 0
+
+    kernel_code = ns.kernel.read_text(encoding="utf-8") if ns.kernel else None
+    result = profile_kernel(
+        task_path=ns.task, kernel_code=kernel_code, warmup=ns.warmup
+    )
     print(result.to_prompt())
     return 0 if result.ok else 1
 
