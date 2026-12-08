@@ -169,6 +169,36 @@ def resolve_gpus(explicit: str | None) -> list[str]:
     return gpus or ["7"]
 
 
+def _trace_is_completed(data: dict[str, object]) -> bool:
+    """Return True if parsed `trace.json` represents a finished agent run."""
+    summary = data.get("summary")
+    if not isinstance(summary, dict):
+        return False
+    if "completed" in summary:
+        return bool(summary["completed"])
+    opt = data.get("optimization")
+    if isinstance(opt, dict) and opt.get("stop_reason") == "running":
+        return False
+    base = data.get("baseline")
+    return not (
+        isinstance(base, dict)
+        and base.get("eager_ms") is not None
+        and data.get("synthesis") is None
+        and opt is None
+    )
+
+
+def is_completed_trace(trace_path: Path) -> bool:
+    """Return True iff `trace_path` exists, is valid JSON, and ran to completion."""
+    if not trace_path.is_file():
+        return False
+    try:
+        data = json.loads(trace_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    return isinstance(data, dict) and _trace_is_completed(data)
+
+
 def _row_from_trace(
     task: TaskSpec,
     trace_path: Path,
@@ -176,6 +206,7 @@ def _row_from_trace(
     wall_s: float | None = None,
     fallback_status: str = "failed",
     fallback_error: str = "",
+    require_completed: bool = False,
 ) -> dict[str, object]:
     """Extract a flat summary row from `<task_dir>/trace.json`."""
     row: dict[str, object] = {
@@ -212,12 +243,16 @@ def _row_from_trace(
     usage = summary.get("llm_usage") or {}
 
     ok = bool(summary.get("ok"))
+    completed = _trace_is_completed(data)
+    succeeded = ok and (not require_completed or completed)
     attempts = synth.get("attempts") or []
     opt_rounds = opt.get("rounds") or []
 
     err = ""
-    if not ok:
-        if base.get("error"):
+    if not succeeded:
+        if require_completed and not completed and fallback_error:
+            err = fallback_error
+        elif base.get("error"):
             err = f"baseline: {str(base['error']).splitlines()[-1][:160]}"
         elif attempts:
             last_a = attempts[-1]
@@ -231,7 +266,7 @@ def _row_from_trace(
 
     row.update(
         {
-            "status": "ok" if ok else fallback_status,
+            "status": "ok" if succeeded else fallback_status,
             "eager_ms": base.get("eager_ms"),
             "compile_ms": base.get("compile_ms"),
             "initial_triton_ms": summary.get("initial_triton_ms"),
@@ -418,6 +453,7 @@ def _run_task_subprocess(
             wall_s=wall_s,
             fallback_status="timeout",
             fallback_error=f"Task timed out after {ns.task_timeout_s:.0f}s",
+            require_completed=True,
         )
     finally:
         with _ACTIVE_LOCK:
@@ -440,7 +476,13 @@ def _run_task_subprocess(
         ]
         tail = f": {stderr_lines[-1][:160]}" if stderr_lines else ""
         fallback_err = f"exit rc={proc.returncode}{tail}"
-    return _row_from_trace(task, trace_path, wall_s=wall_s, fallback_error=fallback_err)
+    return _row_from_trace(
+        task,
+        trace_path,
+        wall_s=wall_s,
+        fallback_error=fallback_err,
+        require_completed=True,
+    )
 
 
 def _format_task_progress(
@@ -573,7 +615,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             marker = (
                 " [cached]"
                 if not ns.force
-                and (out_dir / t.level / t.name / "trace.json").is_file()
+                and is_completed_trace(out_dir / t.level / t.name / "trace.json")
                 else ""
             )
             print(f"  - {t.level}/{t.name}{marker}")
@@ -594,7 +636,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     for task in tasks:
         task_dir = out_dir / task.level / task.name
         trace_path = task_dir / "trace.json"
-        if not ns.force and trace_path.is_file():
+        if not ns.force and is_completed_trace(trace_path):
             row = _row_from_trace(task, trace_path)
             rows.append(row)
             completed_count += 1

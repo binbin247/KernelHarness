@@ -225,3 +225,68 @@ def test_client_retries_on_mid_stream_disconnect(
     assert res == LlmResponse(text="OK", usage=LlmUsage(8, 4, 12))
     assert calls == 2 and closed_count == 2 and sleeps == [1.0]
     assert client.total_usage == LlmUsage(8, 4, 12)
+
+
+def test_client_retries_httpx_and_sse_api_errors_but_not_4xx(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx2
+    from openai import APIError, BadRequestError
+
+    def run_with_first_error(exc: Exception) -> tuple[LlmResponse, int, list[float]]:
+        calls = 0
+        sleeps: list[float] = []
+
+        class FlakyStream:
+            def __init__(self, should_fail: bool) -> None:
+                self._should_fail = should_fail
+
+            def __iter__(self) -> object:
+                if self._should_fail:
+                    raise exc
+                yield SimpleNamespace(
+                    choices=[SimpleNamespace(delta=SimpleNamespace(content="OK"))],
+                    usage=SimpleNamespace(
+                        prompt_tokens=3, completion_tokens=2, total_tokens=5
+                    ),
+                )
+
+            def close(self) -> None:
+                pass
+
+        class FakeOpenAI:
+            def __init__(self, **_kw: object) -> None:
+                self.chat = SimpleNamespace(
+                    completions=SimpleNamespace(create=self._create)
+                )
+
+            def _create(self, **_kw: object) -> object:
+                nonlocal calls
+                calls += 1
+                return FlakyStream(should_fail=(calls == 1))
+
+        monkeypatch.setattr(llm, "OpenAI", FakeOpenAI)
+        monkeypatch.setattr(llm.time, "sleep", sleeps.append)
+        client = LlmClient(
+            LlmConfig(model="test/model", api_key="dummy", max_retries=2)
+        )
+        return (client.complete("hi"), calls, sleeps)
+
+    # Mid-stream httpx2 transport disconnect -> retried
+    res_http, calls_http, sleeps_http = run_with_first_error(
+        httpx2.RemoteProtocolError("peer closed connection")
+    )
+    assert res_http.text == "OK" and calls_http == 2 and sleeps_http == [1.0]
+
+    # Mid-stream bare SSE APIError -> retried
+    req = httpx2.Request("POST", "https://gw.local/v1/chat/completions")
+    res_sse, calls_sse, sleeps_sse = run_with_first_error(
+        APIError("gateway overload", request=req, body={"error": "overload"})
+    )
+    assert res_sse.text == "OK" and calls_sse == 2 and sleeps_sse == [1.0]
+
+    # Non-retryable 400 BadRequestError -> raised immediately without retry
+    resp_400 = httpx2.Response(400, request=req)
+    bad_req = BadRequestError("bad param", response=resp_400, body=None)
+    with pytest.raises(BadRequestError):
+        run_with_first_error(bad_req)

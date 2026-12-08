@@ -160,6 +160,8 @@ def test_run_agent_full_pipeline_writes_best_kernel_and_trace_json(
     trace = json.loads((run_dir / "trace.json").read_text(encoding="utf-8"))
     assert trace["task_name"] == "add_rmsnorm"
     assert trace["summary"]["ok"] is True
+    assert trace["summary"]["completed"] is True
+    assert not list(run_dir.glob("*.tmp"))
     assert trace["summary"]["speedup_vs_eager"] == pytest.approx(8.0)
     assert trace["optimization"]["stop_reason"] == "at_roofline"
     assert trace["synthesis"]["passed"] is True
@@ -186,6 +188,7 @@ def test_run_agent_checkpoints_trace_after_each_phase_and_round(
         trace = read_trace()
         assert trace["baseline"]["eager_ms"] == pytest.approx(16.0)
         assert trace["summary"]["ok"] is False
+        assert trace["summary"]["completed"] is False
         ev = EvaluationResult(passed=True, stage="passed", median_ms=2.5)
         return SynthesisResult(True, INIT_CODE, ev, (AttemptRecord(0, INIT_CODE, ev),))
 
@@ -216,7 +219,9 @@ def test_run_agent_checkpoints_trace_after_each_phase_and_round(
             on_opt_round=lambda rec: seen_rounds.append(rec.round_idx),
         )
     assert seen_rounds == [1, 2]
-    assert read_trace()["summary"]["ok"] is True
+    interrupted_trace = read_trace()
+    assert interrupted_trace["summary"]["ok"] is True
+    assert interrupted_trace["summary"]["completed"] is False
 
 
 def test_run_agent_init_kernel_max_rounds_zero_and_phase1_failure(
@@ -439,3 +444,106 @@ def test_cli_run_log_records_unhandled_traceback_and_restores_stdio(
     log_text = (run_dir / "run.log").read_text(encoding="utf-8")
     assert "Task: task.py" in log_text
     assert "RuntimeError: boom in pipeline" in log_text
+
+
+def test_run_kernelbench_resume_and_incomplete_trace_handling(
+    tmp_path: Path,
+) -> None:
+    import importlib.util
+
+    script_path = Path(__file__).resolve().parents[1] / "scripts" / "run_kernelbench.py"
+    spec = importlib.util.spec_from_file_location("_test_run_kb", script_path)
+    assert spec is not None and spec.loader is not None
+    kb = importlib.util.module_from_spec(spec)
+    sys.modules["_test_run_kb"] = kb
+    spec.loader.exec_module(kb)
+
+    task = kb.TaskSpec(level="level1", task_id=1, path=tmp_path / "1_Matmul.py")
+
+    # 1. Corrupt / truncated trace -> not completed
+    corrupt = tmp_path / "corrupt.json"
+    corrupt.write_text('{"summary": {', encoding="utf-8")
+    assert not kb.is_completed_trace(corrupt)
+
+    # 2. Incomplete checkpoint (Phase 1 passed, timed out in Phase 2) -> NOT completed
+    partial = tmp_path / "partial.json"
+    partial.write_text(
+        json.dumps(
+            {
+                "baseline": {"eager_ms": 10.0, "compile_ms": 8.0},
+                "synthesis": {"passed": True, "attempts": [{"stage": "passed"}]},
+                "optimization": {
+                    "stop_reason": "running",
+                    "rounds": [{"round_idx": 1}],
+                },
+                "summary": {
+                    "ok": True,
+                    "completed": False,
+                    "best_ms": 5.0,
+                    "speedup_vs_eager": 2.0,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert not kb.is_completed_trace(partial)
+    timeout_row = kb._row_from_trace(
+        task,
+        partial,
+        wall_s=120.0,
+        fallback_status="timeout",
+        fallback_error="Task timed out after 10800s",
+        require_completed=True,
+    )
+    assert timeout_row["status"] == "timeout"
+    assert timeout_row["error"] == "Task timed out after 10800s"
+    assert timeout_row["best_ms"] == pytest.approx(5.0)
+
+    # 3. Completed trace -> resumed and marked ok
+    done = tmp_path / "done.json"
+    done.write_text(
+        json.dumps(
+            {
+                "baseline": {"eager_ms": 10.0, "compile_ms": 8.0},
+                "synthesis": {"passed": True, "attempts": [{"stage": "passed"}]},
+                "optimization": {"stop_reason": "converged", "rounds": []},
+                "summary": {
+                    "ok": True,
+                    "completed": True,
+                    "best_ms": 4.0,
+                    "speedup_vs_eager": 2.5,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert kb.is_completed_trace(done)
+    ok_row = kb._row_from_trace(task, done, require_completed=True)
+    assert ok_row["status"] == "ok" and ok_row["error"] == ""
+
+    # 4. Legacy trace without `completed` field
+    legacy_running = tmp_path / "legacy_running.json"
+    legacy_running.write_text(
+        json.dumps(
+            {
+                "baseline": {"eager_ms": 10.0},
+                "optimization": {"stop_reason": "running"},
+                "summary": {"ok": True},
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert not kb.is_completed_trace(legacy_running)
+    legacy_done = tmp_path / "legacy_done.json"
+    legacy_done.write_text(
+        json.dumps(
+            {
+                "baseline": {"eager_ms": 10.0},
+                "synthesis": {"passed": True, "attempts": []},
+                "optimization": {"stop_reason": "max_rounds", "rounds": []},
+                "summary": {"ok": True},
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert kb.is_completed_trace(legacy_done)

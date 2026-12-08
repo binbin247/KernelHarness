@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
@@ -56,6 +58,7 @@ class AgentResult:
     best_ms: float | None
     llm_usage: LlmUsage
     output_dir: Path | None = None
+    completed: bool = True
 
     @property
     def ok(self) -> bool:
@@ -153,6 +156,7 @@ class AgentResult:
             "optimization": opt_dict,
             "summary": {
                 "ok": self.ok,
+                "completed": self.completed,
                 "initial_triton_ms": self.initial_triton_ms,
                 "best_ms": self.best_ms,
                 "speedup_vs_eager": self.speedup_vs_eager,
@@ -172,16 +176,29 @@ def make_run_dir(task_name: str, root: Path = DEFAULT_RUNS_ROOT) -> Path:
     return (root / f"{task_name}_{ts}").resolve()
 
 
+def _atomic_write_text(path: Path, text: str) -> None:
+    """Atomically replace `path` via a sibling temporary file."""
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=path.parent
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp_path, path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
 def _write_artifacts(run_dir: Path | None, result: AgentResult) -> None:
     if run_dir is None:
         return
     if result.ok:
-        (run_dir / "best_kernel.py").write_text(
-            result.best_code.rstrip() + "\n", encoding="utf-8"
-        )
-    (run_dir / "trace.json").write_text(
+        _atomic_write_text(run_dir / "best_kernel.py", result.best_code.rstrip() + "\n")
+    _atomic_write_text(
+        run_dir / "trace.json",
         json.dumps(result.to_trace_dict(), indent=2, ensure_ascii=False) + "\n",
-        encoding="utf-8",
     )
 
 
@@ -255,6 +272,8 @@ def run_agent(
         optimization: OptimizationResult | None = None,
         best_code: str = "",
         best_ms: float | None = None,
+        *,
+        completed: bool = False,
     ) -> AgentResult:
         """Build the current result and persist it so killed runs keep progress."""
         result = AgentResult(
@@ -268,13 +287,14 @@ def run_agent(
             best_ms=best_ms,
             llm_usage=llm.total_usage,
             output_dir=run_dir,
+            completed=completed,
         )
         _write_artifacts(run_dir, result)
         return result
 
     if not baseline.ok:
         emit(f"[baseline] FAILED: {baseline.error}")
-        return checkpoint()
+        return checkpoint(completed=True)
 
     compile_str = (
         f"{baseline.compile_ms:.3f} ms"
@@ -305,13 +325,15 @@ def run_agent(
             on_attempt=on_synth_attempt,
         )
         if not synthesis.passed:
-            return checkpoint(synthesis)
+            return checkpoint(synthesis, completed=True)
         initial_code = synthesis.code
         initial_ms = synthesis.eval_result.median_ms
         checkpoint(synthesis, best_code=initial_code, best_ms=initial_ms)
 
     if cfg.optimization.max_rounds <= 0:
-        return checkpoint(synthesis, best_code=initial_code, best_ms=initial_ms)
+        return checkpoint(
+            synthesis, best_code=initial_code, best_ms=initial_ms, completed=True
+        )
 
     # Stage 2: Phase 2 NCU-guided Roofline optimization
     rounds: list[OptRoundRecord] = []
@@ -352,8 +374,12 @@ def run_agent(
     )
     if optimization.ok:
         return checkpoint(
-            synthesis, optimization, optimization.best_code, optimization.best_ms
+            synthesis,
+            optimization,
+            optimization.best_code,
+            optimization.best_ms,
+            completed=True,
         )
     if init_file is not None:
-        return checkpoint(synthesis, optimization)
-    return checkpoint(synthesis, optimization, initial_code, initial_ms)
+        return checkpoint(synthesis, optimization, completed=True)
+    return checkpoint(synthesis, optimization, initial_code, initial_ms, completed=True)

@@ -12,19 +12,50 @@ from pathlib import Path
 from dotenv import load_dotenv
 from openai import (
     APIConnectionError,
+    APIError,
+    APIStatusError,
     APITimeoutError,
     InternalServerError,
     OpenAI,
     RateLimitError,
 )
 
-_RETRYABLE_STREAM_ERRORS = (
+
+def _load_http_error_types() -> tuple[type[Exception], ...]:
+    types: list[type[Exception]] = []
+    try:
+        import httpx2
+    except ImportError:
+        pass
+    else:
+        types.append(httpx2.HTTPError)
+    try:
+        import httpx
+    except ImportError:
+        pass
+    else:
+        types.append(httpx.HTTPError)
+    return tuple(types)
+
+
+_RETRYABLE_STREAM_ERRORS: tuple[type[Exception], ...] = (
     APIConnectionError,
     APITimeoutError,
     InternalServerError,
     RateLimitError,
     OSError,
+    *_load_http_error_types(),
 )
+_RETRYABLE_STATUS_CODES = frozenset({408, 409, 429})
+
+
+def _is_retryable_stream_error(exc: Exception) -> bool:
+    """Return True for transient mid-stream transport, gateway, or SSE errors."""
+    if isinstance(exc, _RETRYABLE_STREAM_ERRORS):
+        return True
+    if isinstance(exc, APIStatusError):
+        return exc.status_code in _RETRYABLE_STATUS_CODES or exc.status_code >= 500
+    return isinstance(exc, APIError)
 
 
 @dataclass(frozen=True, slots=True)
@@ -145,8 +176,11 @@ class LlmClient:
                         if delta is not None and delta.content:
                             parts.append(delta.content)
                 break
-            except _RETRYABLE_STREAM_ERRORS:
-                if attempt >= self.config.max_retries:
+            except Exception as exc:
+                if (
+                    not _is_retryable_stream_error(exc)
+                    or attempt >= self.config.max_retries
+                ):
                     raise
                 time.sleep(min(2.0**attempt, 8.0))
             finally:

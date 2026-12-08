@@ -399,6 +399,35 @@ def test_compare_outputs_chunked_preserves_inputs_and_detects_mismatches(
     assert err_nan is not None and "Non-finite" in err_nan
 
 
+def test_worker_isolates_triton_and_inductor_cache_dirs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from nano_kernel_agent.evaluation import evaluator
+
+    task_file = tmp_path / "dummy_task.py"
+    task_file.write_text("pass\n", encoding="utf-8")
+    seen_env: dict[str, str] = {}
+
+    def fake_run_isolated(
+        cmd: object, *, env: dict[str, str], timeout_s: float
+    ) -> tuple[int, str, str]:
+        _ = (cmd, timeout_s)
+        seen_env.update(env)
+        args = list(cmd)  # type: ignore[arg-type]
+        res_path = Path(args[args.index("--result-json") + 1])
+        res_path.write_text('{"eager_ms": 1.0, "compile_ms": 0.8}', encoding="utf-8")
+        return (0, "", "")
+
+    monkeypatch.setattr(evaluator, "run_isolated", fake_run_isolated)
+    res = benchmark_baselines(task_path=task_file)
+    assert res.ok
+    triton_dir = Path(seen_env["TRITON_CACHE_DIR"])
+    inductor_dir = Path(seen_env["TORCHINDUCTOR_CACHE_DIR"])
+    assert triton_dir.name == ".triton_cache"
+    assert inductor_dir.name == ".inductor_cache"
+    assert triton_dir.parent == inductor_dir.parent
+
+
 @pytest.mark.gpu
 def test_evaluate_kernel_and_baselines_live_gpu_smoke() -> None:
     """End-to-end GPU test verifying fixture, error stages, and baselines."""

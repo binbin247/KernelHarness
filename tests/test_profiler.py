@@ -210,6 +210,90 @@ def test_profile_kernel_without_csv_path_writes_no_persistent_csv(
     assert res.profile is not None and res.profile.kernel_name == "my_kernel"
 
 
+def test_profiler_worker_releases_ref_model_before_loading_inputs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import contextlib
+    import sys
+    from types import ModuleType, SimpleNamespace
+
+    from nano_kernel_agent.profiling import profiler_worker
+
+    events: list[str] = []
+
+    class FakeModel:
+        def __init__(self, tag: str) -> None:
+            self.tag = tag
+            self.loaded_state: dict[str, int] | None = None
+
+        def to(self, _dev: str) -> FakeModel:
+            return self
+
+        def eval(self) -> FakeModel:
+            return self
+
+        def state_dict(self) -> dict[str, int]:
+            return {"w": 1}
+
+        def load_state_dict(self, state: dict[str, int], *, strict: bool) -> None:
+            assert strict is True
+            self.loaded_state = dict(state)
+            events.append("load_state_dict")
+
+        def __call__(self, x: object) -> object:
+            events.append(f"forward:{self.tag}")
+            return x
+
+    class FakeTensor:
+        def to(self, _dev: str) -> FakeTensor:
+            events.append("input_to_cuda")
+            return self
+
+    task_mod = SimpleNamespace(
+        get_init_inputs=lambda: [],
+        Model=lambda: FakeModel("ref"),
+        get_inputs=lambda: (events.append("get_inputs"), [FakeTensor()])[1],
+    )
+    cand_mod = SimpleNamespace(ModelNew=lambda: FakeModel("cand"))
+
+    def fake_load_module(_path: Path, mod_name: str) -> object:
+        return task_mod if "task" in mod_name else cand_mod
+
+    fake_torch = ModuleType("torch")
+    fake_torch.manual_seed = lambda _s: None  # type: ignore[attr-defined]
+    fake_torch.is_tensor = lambda obj: isinstance(obj, FakeTensor)  # type: ignore[attr-defined]
+    fake_torch.no_grad = contextlib.nullcontext  # type: ignore[attr-defined]
+    fake_torch.cuda = SimpleNamespace(  # type: ignore[attr-defined]
+        empty_cache=lambda: events.append("empty_cache"),
+        synchronize=lambda: None,
+        nvtx=SimpleNamespace(
+            range_push=lambda name: events.append(f"nvtx_push:{name}"),
+            range_pop=lambda: events.append("nvtx_pop"),
+        ),
+    )
+
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setattr(profiler_worker, "load_module", fake_load_module)
+    monkeypatch.setattr(
+        profiler_worker, "flush_l2_cache", lambda: events.append("flush_l2")
+    )
+
+    profiler_worker.run_target(
+        tmp_path / "task.py", warmup=1, candidate_path=tmp_path / "cand.py", seed=7
+    )
+    assert events == [
+        "load_state_dict",
+        "empty_cache",
+        "get_inputs",
+        "input_to_cuda",
+        "forward:cand",
+        "flush_l2",
+        f"nvtx_push:{profiler_worker.NVTX_RANGE_NAME}",
+        "forward:cand",
+        "nvtx_pop",
+    ]
+
+
 @pytest.mark.gpu
 def test_profile_kernel_live_ncu_smoke(tmp_path: Path) -> None:
     """End-to-end GPU smoke test on `tasks/add_rmsnorm.py` and its Triton fixture."""

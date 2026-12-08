@@ -112,6 +112,7 @@ def _run_worker(
     """
     env = os.environ.copy()
     env["TRITON_CACHE_DIR"] = str(triton_cache_dir)
+    env["TORCHINDUCTOR_CACHE_DIR"] = str(triton_cache_dir.parent / ".inductor_cache")
     env["PYTHONPATH"] = os.pathsep.join(
         [str(Path(__file__).resolve().parents[2]), *sys.path]
     )
