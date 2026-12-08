@@ -43,13 +43,13 @@ def run_target(
     task_mod = _import_module(task_path, "_nano_prof_task")
     torch.manual_seed(seed)
     init_inputs = list(task_mod.get_init_inputs())
-    ref_model = task_mod.Model(*init_inputs).cuda().eval()
-    inputs = [t.cuda() if torch.is_tensor(t) else t for t in task_mod.get_inputs()]
+    ref_model = task_mod.Model(*init_inputs).to("cuda").eval()
+    inputs = [t.to("cuda") if torch.is_tensor(t) else t for t in task_mod.get_inputs()]
 
     if candidate_path is not None:
         cand_mod = _import_module(candidate_path, "_nano_prof_candidate")
         torch.manual_seed(seed)
-        target = cand_mod.ModelNew(*init_inputs).cuda().eval()
+        target = cand_mod.ModelNew(*init_inputs).to("cuda").eval()
         if ref_state := ref_model.state_dict():
             target.load_state_dict(ref_state, strict=True)
     else:
