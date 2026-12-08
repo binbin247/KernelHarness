@@ -223,22 +223,27 @@ def synthesize_kernel(
     )
 
 
-def _configure_utf8_stdio() -> None:
+def configure_utf8_stdio() -> None:
+    """Configure stdout/stderr to UTF-8 so Unicode output works on ASCII locales."""
     for stream in (sys.stdout, sys.stderr):
         reconfigure = getattr(stream, "reconfigure", None)
         if callable(reconfigure):
             reconfigure(encoding="utf-8", errors="replace")
 
 
-def _print_attempt(rec: AttemptRecord) -> None:
+def format_attempt(rec: AttemptRecord) -> str:
+    """Format one synthesis/repair attempt into a concise one-line status string."""
     res = rec.eval_result
     kind = "synthesis" if rec.attempt == 0 else f"repair {rec.attempt}"
     if res.passed:
         ms_s = f"{res.median_ms:.3f} ms" if res.median_ms is not None else "n/a"
-        print(f"[{kind}] PASSED | median={ms_s}", flush=True)
-    else:
-        summary = _summarize_error(rec.attempt, res).split(": ", 1)[-1]
-        print(f"[{kind}] FAILED [{res.stage}]: {summary}", flush=True)
+        return f"[{kind}] PASSED | median={ms_s}"
+    summary = _summarize_error(rec.attempt, res).split(": ", 1)[-1]
+    return f"[{kind}] FAILED [{res.stage}]: {summary}"
+
+
+def _print_attempt(rec: AttemptRecord) -> None:
+    print(format_attempt(rec), flush=True)
 
 
 def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
@@ -271,8 +276,11 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 
 
 def _main(argv: Sequence[str] | None = None) -> int:
-    _configure_utf8_stdio()
+    configure_utf8_stdio()
     ns = _parse_args(argv)
+    if not ns.task.is_file():
+        print(f"Task file not found: {ns.task}", file=sys.stderr)
+        return 1
 
     llm = LlmClient(LlmConfig.from_env())
     gpu = probe_gpu_profile()

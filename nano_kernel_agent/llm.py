@@ -4,12 +4,27 @@ from __future__ import annotations
 
 import os
 import threading
+import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
 from dotenv import load_dotenv
-from openai import OpenAI
+from openai import (
+    APIConnectionError,
+    APITimeoutError,
+    InternalServerError,
+    OpenAI,
+    RateLimitError,
+)
+
+_RETRYABLE_STREAM_ERRORS = (
+    APIConnectionError,
+    APITimeoutError,
+    InternalServerError,
+    RateLimitError,
+    OSError,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -106,29 +121,38 @@ class LlmClient:
         if self.config.reasoning_effort is not None:
             extra["reasoning_effort"] = self.config.reasoning_effort
 
-        stream = self._client.chat.completions.create(
-            model=self.config.model, messages=list(messages), **extra
-        )
         parts: list[str] = []
         saw_choice = False
         usage = LlmUsage()
-        try:
-            for chunk in stream:
-                if (u := getattr(chunk, "usage", None)) is not None:
-                    usage = LlmUsage(
-                        u.prompt_tokens or 0,
-                        u.completion_tokens or 0,
-                        u.total_tokens or 0,
-                    )
-                if chunk.choices:
-                    saw_choice = True
-                    delta = chunk.choices[0].delta
-                    if delta is not None and delta.content:
-                        parts.append(delta.content)
-        finally:
-            close = getattr(stream, "close", None)
-            if callable(close):
-                close()
+        for attempt in range(self.config.max_retries + 1):
+            stream = self._client.chat.completions.create(
+                model=self.config.model, messages=list(messages), **extra
+            )
+            parts = []
+            saw_choice = False
+            usage = LlmUsage()
+            try:
+                for chunk in stream:
+                    if (u := getattr(chunk, "usage", None)) is not None:
+                        usage = LlmUsage(
+                            u.prompt_tokens or 0,
+                            u.completion_tokens or 0,
+                            u.total_tokens or 0,
+                        )
+                    if chunk.choices:
+                        saw_choice = True
+                        delta = chunk.choices[0].delta
+                        if delta is not None and delta.content:
+                            parts.append(delta.content)
+                break
+            except _RETRYABLE_STREAM_ERRORS:
+                if attempt >= self.config.max_retries:
+                    raise
+                time.sleep(min(2.0**attempt, 8.0))
+            finally:
+                close = getattr(stream, "close", None)
+                if callable(close):
+                    close()
 
         with self._usage_lock:
             self._total_usage = self._total_usage + usage

@@ -403,3 +403,67 @@ def test_initial_eval_failure_and_invalid_config(
         )
     with pytest.raises(ValueError, match="patience"):
         OptimizationConfig(patience=0)
+
+
+def test_optimizer_passes_save_csv_flag_and_clears_stale_best_profile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    task_file = tmp_path / "task.py"
+    task_file.write_text(SAMPLE_TASK, encoding="utf-8")
+    v1_code = INIT_CODE.replace("_init_kernel", "_faster_kernel")
+
+    prof_kwargs: list[dict[str, object]] = []
+
+    def fake_profile(**kw: object) -> ProfileResult:
+        prof_kwargs.append(dict(kw))
+        return _fake_profile(kernel_count=1, memory_sol=82.0, at_roofline=False)
+
+    monkeypatch.setattr(optimizer, "profile_kernel", fake_profile)
+    monkeypatch.setattr(
+        optimizer,
+        "evaluate_kernel",
+        lambda **_kw: EvaluationResult(passed=True, stage="passed", median_ms=1.5),
+    )
+
+    llm = FakeLlm(
+        [
+            _diag_json(),
+            f"HYPOTHESIS: Faster kernel\n```python\n{v1_code}\n```",
+        ]
+    )
+    res = optimize_kernel(
+        task_path=task_file,
+        initial_code=INIT_CODE,
+        initial_ms=2.0,
+        llm=llm,  # type: ignore[arg-type]
+        gpu_profile=_fake_gpu(),
+        config=OptimizationConfig(max_rounds=1),
+        output_dir=None,
+    )
+    assert prof_kwargs[0]["save_csv"] is False
+    assert prof_kwargs[0]["csv_path"] is None
+    assert res.rounds[0].accepted
+    assert res.rounds[0].profile_result is not None
+    assert res.best_profile is None
+
+    # Non-LLM exception in evaluate_kernel must not be swallowed as stage="llm"
+    monkeypatch.setattr(
+        optimizer,
+        "evaluate_kernel",
+        lambda **_kw: (_ for _ in ()).throw(OSError("disk full")),
+    )
+    llm2 = FakeLlm(
+        [
+            _diag_json(),
+            f"HYPOTHESIS: Test\n```python\n{v1_code}\n```",
+        ]
+    )
+    with pytest.raises(OSError, match="disk full"):
+        optimize_kernel(
+            task_path=task_file,
+            initial_code=INIT_CODE,
+            initial_ms=2.0,
+            llm=llm2,  # type: ignore[arg-type]
+            gpu_profile=_fake_gpu(),
+            config=OptimizationConfig(max_rounds=1),
+        )

@@ -20,15 +20,17 @@ from nano_kernel_agent.agent import (
 )
 from nano_kernel_agent.gpu_specs import probe_gpu_profile
 from nano_kernel_agent.llm import LlmClient, LlmConfig
-from nano_kernel_agent.optimizer import OptimizationConfig, OptRoundRecord
-from nano_kernel_agent.synthesizer import AttemptRecord, SynthesisConfig
-
-
-def _configure_utf8_stdio() -> None:
-    for stream in (sys.stdout, sys.stderr):
-        reconfigure = getattr(stream, "reconfigure", None)
-        if callable(reconfigure):
-            reconfigure(encoding="utf-8", errors="replace")
+from nano_kernel_agent.optimizer import (
+    OptimizationConfig,
+    OptRoundRecord,
+    format_round,
+)
+from nano_kernel_agent.synthesizer import (
+    AttemptRecord,
+    SynthesisConfig,
+    configure_utf8_stdio,
+    format_attempt,
+)
 
 
 def _print_status(msg: str) -> None:
@@ -37,36 +39,11 @@ def _print_status(msg: str) -> None:
 
 
 def _print_synth_attempt(rec: AttemptRecord) -> None:
-    res = rec.eval_result
-    kind = "synthesis" if rec.attempt == 0 else f"repair {rec.attempt}"
-    if res.passed:
-        ms_s = f"{res.median_ms:.3f} ms" if res.median_ms is not None else "n/a"
-        _print_status(f"[phase 1 | {kind}] PASSED | median={ms_s}")
-    else:
-        lines = [ln.strip() for ln in res.error.splitlines() if ln.strip()]
-        tail = lines[-1][:180] if lines else "unknown error"
-        _print_status(f"[phase 1 | {kind}] FAILED [{res.stage}]: {tail}")
+    _print_status(f"[phase 1] {format_attempt(rec)}")
 
 
 def _print_opt_round(rec: OptRoundRecord) -> None:
-    hyp = f" | {rec.hypothesis}" if rec.hypothesis else ""
-    if rec.accepted and rec.after_ms is not None:
-        gain = (rec.before_ms - rec.after_ms) / rec.before_ms * 100.0
-        _print_status(
-            f"[round {rec.round_idx}] ACCEPTED "
-            f"{rec.before_ms:.3f} -> {rec.after_ms:.3f} ms (+{gain:.1f}%){hyp}"
-        )
-    elif rec.eval_result.passed and rec.after_ms is not None:
-        _print_status(
-            f"[round {rec.round_idx}] REJECTED "
-            f"{rec.before_ms:.3f} -> {rec.after_ms:.3f} ms{hyp}"
-        )
-    else:
-        lines = [ln.strip() for ln in rec.eval_result.error.splitlines() if ln.strip()]
-        tail = lines[-1][:180] if lines else "unknown error"
-        _print_status(
-            f"[round {rec.round_idx}] FAILED [{rec.eval_result.stage}] {tail}{hyp}"
-        )
+    _print_status(format_round(rec))
 
 
 def _fmt_speedup(ref_ms: float | None, target_ms: float | None) -> str:
@@ -194,8 +171,14 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entrypoint returning process exit code."""
-    _configure_utf8_stdio()
+    configure_utf8_stdio()
     ns = _parse_args(argv)
+    if not ns.task.is_file():
+        print(f"Task file not found: {ns.task}", file=sys.stderr)
+        return 1
+    if ns.init_kernel is not None and not ns.init_kernel.is_file():
+        print(f"Initial kernel file not found: {ns.init_kernel}", file=sys.stderr)
+        return 1
 
     llm = LlmClient(LlmConfig.from_env())
     gpu = probe_gpu_profile()

@@ -190,6 +190,46 @@ def test_next_round_csv_path_increments_without_colliding(tmp_path: Path) -> Non
     assert p_next.name == "add_rmsnorm_round_004.csv"
 
 
+def test_profile_kernel_save_csv_false_writes_no_persistent_csv(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    task_file = tmp_path / "dummy_task.py"
+    task_file.write_text("pass\n", encoding="utf-8")
+
+    monkeypatch.setattr(profiler, "find_ncu_binary", lambda _=None: "/fake/ncu")
+
+    def forbid_next_round(*_a: object, **_kw: object) -> Path:
+        raise AssertionError(
+            "next_round_csv_path must not be called when save_csv=False"
+        )
+
+    monkeypatch.setattr(profiler, "next_round_csv_path", forbid_next_round)
+
+    def fake_popen(cmd: list[str], **_kw: object) -> object:
+        log_arg = next(a for a in cmd if a.startswith("--log-file="))
+        out_path = Path(log_arg.split("=", 1)[1])
+        out_path.write_text(
+            f'"ID","Kernel Name","{COMPUTE_SOL.key}","{MEMORY_SOL.key}"\n'
+            '"","","%","%"\n'
+            '"0","my_kernel","10.0","85.0"\n',
+            encoding="utf-8",
+        )
+
+        class DoneProc:
+            pid = 42
+            returncode = 0
+
+            def communicate(self, timeout: float | None = None) -> tuple[str, str]:
+                return ("", "")
+
+        return DoneProc()
+
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
+    res = profile_kernel(task_path=task_file, save_csv=False)
+    assert res.ok and res.csv_path is None
+    assert res.profile is not None and res.profile.kernel_name == "my_kernel"
+
+
 @pytest.mark.gpu
 def test_profile_kernel_live_ncu_smoke(tmp_path: Path) -> None:
     """End-to-end GPU smoke test on `tasks/add_rmsnorm.py` and its Triton fixture."""

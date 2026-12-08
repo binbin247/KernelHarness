@@ -254,6 +254,7 @@ def _evaluate_with_repair(
             code = extract_python_code(resp.text)
         except Exception:
             break
+        emit(f"[round {round_idx}] evaluating repaired candidate on GPU...")
         eval_res = _eval(task_file, code, cfg)
     return (code, eval_res)
 
@@ -278,6 +279,7 @@ def _profile_best(
         warmup=cfg.profile_warmup,
         timeout_s=cfg.profile_timeout_s,
         csv_path=csv_path,
+        save_csv=run_dir is not None,
     )
     if prof.ok and prof.profile is not None:
         kp = prof.profile
@@ -330,23 +332,28 @@ def _propose_and_evaluate(
     emit(f"[round {round_idx}] optimizing kernel with LLM...")
     try:
         opt_resp = llm.complete(opt_prompt, system_prompt=system_prompt)
-        hypothesis = extract_hypothesis(opt_resp.text)
-        cand_code = extract_python_code(opt_resp.text)
-        cand_code, eval_res = _evaluate_with_repair(
-            task_file=task_file,
-            cand_code=cand_code,
-            llm=llm,
-            system_prompt=system_prompt,
-            gpu_prompt=gpu_prompt,
-            ref_source=ref_source,
-            cfg=cfg,
-            round_idx=round_idx,
-            emit=emit,
-        )
-    except CodeExtractionError as exc:
-        eval_res = EvaluationResult(passed=False, stage="extract", error=str(exc))
     except Exception as exc:
         eval_res = EvaluationResult(passed=False, stage="llm", error=str(exc))
+        return (hypothesis, cand_code, eval_res)
+
+    hypothesis = extract_hypothesis(opt_resp.text)
+    try:
+        cand_code = extract_python_code(opt_resp.text)
+    except CodeExtractionError as exc:
+        eval_res = EvaluationResult(passed=False, stage="extract", error=str(exc))
+        return (hypothesis, cand_code, eval_res)
+
+    cand_code, eval_res = _evaluate_with_repair(
+        task_file=task_file,
+        cand_code=cand_code,
+        llm=llm,
+        system_prompt=system_prompt,
+        gpu_prompt=gpu_prompt,
+        ref_source=ref_source,
+        cfg=cfg,
+        round_idx=round_idx,
+        emit=emit,
+    )
 
     if run_dir is not None and cand_code:
         _save_code(run_dir / f"round_{round_idx:02d}.py", cand_code)
@@ -470,6 +477,8 @@ def optimize_kernel(
         )
 
         before_ms = best_ms
+        round_profile = best_profile
+        round_diagnosis = best_diagnosis
         after_ms = eval_res.median_ms if eval_res.passed else None
         accepted = after_ms is not None and after_ms < before_ms * (
             1.0 - cfg.min_improvement_pct / 100.0
@@ -478,6 +487,7 @@ def optimize_kernel(
         reflexion: Reflexion | None = None
         if accepted and after_ms is not None:
             best_code, best_ms = cand_code, after_ms
+            best_profile = None
             best_diagnosis = None
             need_reprofile, stale_rounds = True, 0
             if run_dir is not None:
@@ -507,8 +517,8 @@ def optimize_kernel(
             accepted=accepted,
             code=cand_code,
             eval_result=eval_res,
-            profile_result=best_profile,
-            diagnosis=best_diagnosis,
+            profile_result=round_profile,
+            diagnosis=round_diagnosis,
             reflexion=reflexion,
         )
         rounds.append(rec)
@@ -542,26 +552,25 @@ def _print_status(msg: str) -> None:
     print(f"[{ts}] {msg}", flush=True)
 
 
-def _print_round(rec: OptRoundRecord) -> None:
+def format_round(rec: OptRoundRecord) -> str:
+    """Format one optimization round into a concise one-line status string."""
     hyp = f" | {rec.hypothesis}" if rec.hypothesis else ""
     if rec.accepted and rec.after_ms is not None:
         gain = (rec.before_ms - rec.after_ms) / rec.before_ms * 100.0
-        print(
+        return (
             f"[round {rec.round_idx}] ACCEPTED "
-            f"{rec.before_ms:.3f} -> {rec.after_ms:.3f} ms (+{gain:.1f}%){hyp}",
-            flush=True,
+            f"{rec.before_ms:.3f} -> {rec.after_ms:.3f} ms (+{gain:.1f}%){hyp}"
         )
-    elif rec.eval_result.passed and rec.after_ms is not None:
-        print(
+    if rec.eval_result.passed and rec.after_ms is not None:
+        return (
             f"[round {rec.round_idx}] REJECTED "
-            f"{rec.before_ms:.3f} -> {rec.after_ms:.3f} ms{hyp}",
-            flush=True,
+            f"{rec.before_ms:.3f} -> {rec.after_ms:.3f} ms{hyp}"
         )
-    else:
-        print(
-            f"[round {rec.round_idx}] FAILED {_short_error(rec.eval_result)}{hyp}",
-            flush=True,
-        )
+    return f"[round {rec.round_idx}] FAILED {_short_error(rec.eval_result)}{hyp}"
+
+
+def _print_round(rec: OptRoundRecord) -> None:
+    print(format_round(rec), flush=True)
 
 
 def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
@@ -614,6 +623,12 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 def _main(argv: Sequence[str] | None = None) -> int:
     _configure_utf8_stdio()
     ns = _parse_args(argv)
+    if not ns.task.is_file():
+        print(f"Task file not found: {ns.task}", file=sys.stderr)
+        return 1
+    if not ns.kernel.is_file():
+        print(f"Kernel file not found: {ns.kernel}", file=sys.stderr)
+        return 1
 
     llm = LlmClient(LlmConfig.from_env())
     gpu = probe_gpu_profile()

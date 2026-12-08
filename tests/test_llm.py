@@ -176,3 +176,52 @@ def test_client_raises_on_empty_choices(monkeypatch: pytest.MonkeyPatch) -> None
     client = LlmClient(LlmConfig(model="test/model", api_key="dummy"))
     with pytest.raises(RuntimeError, match="empty choices"):
         client.complete("hello")
+
+
+def test_client_retries_on_mid_stream_disconnect(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = 0
+    closed_count = 0
+    sleeps: list[float] = []
+
+    class FlakyStream:
+        def __init__(self, fail: bool) -> None:
+            self._fail = fail
+
+        def __iter__(self) -> object:
+            yield SimpleNamespace(
+                choices=[SimpleNamespace(delta=SimpleNamespace(content="O"))],
+                usage=None,
+            )
+            if self._fail:
+                raise OSError("mid-stream disconnect")
+            yield SimpleNamespace(
+                choices=[SimpleNamespace(delta=SimpleNamespace(content="K"))],
+                usage=SimpleNamespace(
+                    prompt_tokens=8, completion_tokens=4, total_tokens=12
+                ),
+            )
+
+        def close(self) -> None:
+            nonlocal closed_count
+            closed_count += 1
+
+    class FlakyCompletions:
+        def create(self, **_kwargs: object) -> object:
+            nonlocal calls
+            calls += 1
+            return FlakyStream(fail=(calls == 1))
+
+    class FlakyOpenAI:
+        def __init__(self, **_kwargs: object) -> None:
+            self.chat = SimpleNamespace(completions=FlakyCompletions())
+
+    monkeypatch.setattr(llm, "OpenAI", FlakyOpenAI)
+    monkeypatch.setattr(llm.time, "sleep", sleeps.append)
+
+    client = LlmClient(LlmConfig(model="test/model", api_key="dummy", max_retries=2))
+    res = client.complete("hello")
+    assert res == LlmResponse(text="OK", usage=LlmUsage(8, 4, 12))
+    assert calls == 2 and closed_count == 2 and sleeps == [1.0]
+    assert client.total_usage == LlmUsage(8, 4, 12)

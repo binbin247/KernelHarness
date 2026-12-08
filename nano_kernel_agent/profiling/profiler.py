@@ -299,6 +299,7 @@ def profile_kernel(
     timeout_s: float = 120.0,
     ncu_bin: str | None = None,
     csv_path: str | Path | None = None,
+    save_csv: bool = True,
 ) -> ProfileResult:
     """Profile a reference or candidate Triton `ModelNew` kernel with NCU."""
     if (resolved_ncu := find_ncu_binary(ncu_bin)) is None:
@@ -306,14 +307,16 @@ def profile_kernel(
     if not (task_file := Path(task_path).resolve()).is_file():
         return ProfileResult(error=f"Task file not found: {task_file}")
 
+    saved_csv: Path | None = None
     if csv_path is not None:
-        out_csv = Path(csv_path).resolve()
-        out_csv.parent.mkdir(parents=True, exist_ok=True)
-    else:
-        out_csv = next_round_csv_path(task_file.stem)
+        saved_csv = Path(csv_path).resolve()
+        saved_csv.parent.mkdir(parents=True, exist_ok=True)
+    elif save_csv:
+        saved_csv = next_round_csv_path(task_file.stem)
 
     with tempfile.TemporaryDirectory(prefix="nano_ncu_") as tmp:
         tmp_dir = Path(tmp)
+        out_csv = saved_csv if saved_csv is not None else tmp_dir / "ncu.csv"
         worker_args = [
             "--task",
             str(task_file),
@@ -364,7 +367,7 @@ def profile_kernel(
             )
         except ValueError as exc:
             return ProfileResult(error=str(exc))
-        return ProfileResult(profile=profile, csv_path=out_csv)
+        return ProfileResult(profile=profile, csv_path=saved_csv)
 
 
 def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:

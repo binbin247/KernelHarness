@@ -122,61 +122,42 @@ LLM 生成的候选 Triton 文件对应遵循 KernelBench 的 `ModelNew` 契约�
 - `class ModelNew(nn.Module)`：与 `Model` 保持相同的 `__init__` 参数、权重命名与 `forward` 语义，核心计算全部在 `@triton.jit` 内核中完成（AST 防作弊允许 `nn.Module` / `nn.Parameter` 壳子，仍禁止 `nn.Linear` / `F.*` / `torch.matmul` 等 PyTorch 计算回退）。
 
 ### 2. `evaluation/`：三道防线规范
-每次评测严格按顺序过三关，执行阶段运行在独立 `spawn` 子进程中（默认超时 60s，超时强杀进程树）：
-1. **Gate 1 — AST 静态防作弊**（父进程执行）：
-   - 必须存在 `@triton.jit` 装饰函数；
-   - 允许 `class ModelNew(nn.Module)` 与 `__init__` 中的权重容器定义以对齐 `state_dict()`，但严禁在 `forward()` 及辅助函数中调用任何 `nn.Module` 计算层、`F.*`、`torch.ops.aten` 及 `torch.matmul/mm/bmm/einsum/softmax/layer_norm/rms_norm/gelu/silu/relu` 等高层算子回退；
-   - 禁止 `inspect`、`sys._getframe`、`globals()`、`locals()`、`__import__`、`getattr(torch, ...)`、`eval`/`exec`；
-   - 禁止在候选代码中调用 `torch.cuda.Event`、`synchronize`、`Stream` 等计时/同步篡改原语。
-2. **Gate 2 — 多 Shape / 多 Seed 精度校验**：
-   - 覆盖 3 组随机 seed 的 `get_inputs` + 全部 `get_edge_inputs`；
-   - 校验无 `NaN`/`Inf`、shape/dtype 一致、`torch.allclose(..., atol=atol, rtol=rtol)` 通过，返回 `max_abs_err`。
+每次评测严格按顺序过三关，执行阶段运行在独立子进程中（默认超时 120s，独立进程组超时 `SIGKILL` 强杀）：
+1. **Gate 1 — AST 静态防作弊**（父进程执行，`ast_checker.py`）：
+   - 必须定义并实际 launch `@triton.jit` 核，导出 `class ModelNew(nn.Module).forward`；
+   - 允许 `ModelNew.__init__` 声明 `nn.Parameter` 或权重容器子模块以对齐 `state_dict()`，严禁在 `forward()` 及辅助函数中调用 `self.<submodule>(...)`、`nn.*`、`F.*`、`torch.ops.*`、PyTorch 计算算子 / `@`；
+   - 禁止 `inspect`、`_getframe`、`globals`、`locals`、`__import__`、`getattr`、`eval`/`exec`、`subprocess`、`ctypes`、`tasks`；
+   - 禁止在候选代码中调用 `torch.cuda.Event`、`Stream`/`stream`、`synchronize` 等计时/同步篡改原语。
+2. **Gate 2 — 多 Seed 精度校验**（`evaluator_worker.py`）：
+   - 同步 `load_state_dict(ref.state_dict(), strict=True)`，覆盖 3 组随机种子（默认 `seeds=(0, 1, 2)`）的 `get_inputs()`；
+   - 校验输出个数、类型、shape、device、dtype、无 `NaN`/`Inf` 与 `torch.allclose`（未显式指定时按 dtype 自动容差：`BF16/FP16` 为 `2e-2`，`FP32/FP64` 为 `1e-4`）。
 3. **Gate 3 — 动态刷 L2 + CUDA Event 精准测速**：
-   - 动态读取 `torch.cuda.get_device_properties(0).L2_cache_size`，分配 `max(int(l2 * 2.5), 256 * 1024**2)` 字节缓冲；
-   - Warmup（走完 JIT 编译与 `@triton.autotune`）；
-   - 测 30 次：每次先刷空 L2，再用 `torch.cuda.Event` 计时，取中位数耗时（ms）；
-   - 同口径测出 `PyTorch Eager` 与 `torch.compile(mode="max-autotune")` 基线。
+   - 动态读取 `torch.cuda.get_device_properties(0).L2_cache_size`，分配 `max(int(l2 * 3), 32 MiB)` 缓冲；
+   - Warmup（默认 10 次，走完 JIT 与 `@triton.autotune`），再测 `repeat`（默认 50 次）：每次 `_flush_l2_cache()` 后用 `torch.cuda.Event` 计时取中位数 `median_ms`；
+   - 同口径由 `benchmark_baselines()` 测出 `PyTorch Eager` 与 `torch.compile` 基线（`torch.compile` 失败时优雅降级为 `None`）。
 
-### 3. `profiler.py`：精简版 NCU Profiler + Roofline 三分类
-- **二进制探测**：优先 `shutil.which("ncu")`，自动回退检查 `/usr/local/cuda-12.9/bin/ncu`、`/usr/local/cuda/bin/ncu`；若不可用则返回明确降级信息，不阻断优化主流程。
-- **NVTX 精准圈选**（避免 `--launch-skip` 在 `@triton.autotune` 配置数变动时错采）：
-  - 临时 wrapper 先执行 warmup（含 autotune）→ 刷 L2 → `torch.cuda.nvtx.range_push("nano_target")` → 调用 1 次 `kernel_fn(*inputs)` → `range_pop()`；
-  - 命令：`ncu --nvtx --nvtx-include "nano_target/" --csv --metrics <METRICS> <python> <wrapper.py>`。
-- **精选 12 个核心 NCU 指标**：
-  - **Roofline SOL（2）**：
-    - `sm__throughput.avg.pct_of_peak_sustained_elapsed`（Compute SOL %）
-    - `gpu__compute_memory_throughput.avg.pct_of_peak_sustained_elapsed`（Memory SOL %）
-  - **显存与缓存（4）**：
-    - `dram__throughput.avg.pct_of_peak_sustained_elapsed`
-    - `l1tex__t_sector_hit_rate.pct`
-    - `lts__t_sector_hit_rate.pct`
-    - `smsp__sass_average_data_bytes_per_sector_mem_global_op_ld.pct`（全局访存合并度）
-  - **Occupancy 与资源限制（4）**：
-    - `sm__warps_active.avg.pct_of_peak_sustained_active`
-    - `launch__registers_per_thread`
-    - `launch__shared_mem_per_block_allocated`
-    - `launch__occupancy_limit_registers` / `launch__occupancy_limit_shared_mem`
-  - **主要 Stall 原因（2）**：
-    - `smsp__warp_issue_stalled_long_scoreboard_per_warp_active.pct`
-    - `smsp__warp_issue_stalled_barrier_per_warp_active.pct`
-- **Roofline 三分类与早停**：
-  - `compute_sol < 60%` 且 `memory_sol < 60%` → `underutilized`；
-  - 否则 `memory_sol >= compute_sol` → `memory`，反之 → `compute`；
-  - `efficiency_pct = max(compute_sol, memory_sol)`，当 `efficiency_pct >= 92.0` 触发早停。
-- **架构 Playbook 自动切换**：按 `torch.cuda.get_device_capability()` 注入：
-  - `sm_89`（L40S）：禁 TMA/WGMMA/Cluster，SMEM ≤ 96 KB，GDDR6 864 GB/s 偏 Memory-Bound，主打融合、向量化访存、善用 96 MB L2；
-  - `sm_90`（H800）：支持更高 SMEM（228 KB/SM）、更大 Tile 与多级流水线。
+### 3. `profiling/`：NCU Profiler + 18 指标 Schema + Roofline 三分类
+- **二进制探测**：优先 `shutil.which("ncu")`，自动回退 `/usr/local/cuda/bin/ncu` 及 `/usr/local/cuda*/bin/ncu`；不可用时优雅降级不阻断主流程。
+- **NVTX 精准圈选**：`profiler_worker.py` 先 warmup → 刷 L2 → `nvtx.range_push("nano_target")` → 执行 1 次 `forward()` → `range_pop()`；通过 `--csv --page=raw --print-units base --nvtx --nvtx-include "nano_target/" --log-file=...` 采集，支持 `save_csv` 控制是否持久化 CSV。
+- **单源 18 个 `MetricSpec` 指标（`metric_schema.py`）**：
+  - **Core（4）**：`COMPUTE_SOL`、`MEMORY_SOL`、`TENSOR_CORE`、`SM_CYCLES`；
+  - **Memory & Cache（6）**：DRAM SOL、DRAM Read (MiB)、DRAM Write (MiB)、L1 Hit、L2 Hit、Global Load Coalescing；
+  - **Occupancy & Launch Limits（5）**：Active Warps、Regs/Thread、SMEM/Block、Reg Limit、SMEM Limit；
+  - **Warp Stalls（3）**：Long Scoreboard (DRAM)、Short Scoreboard (SMEM/L1)、Barrier。
+- **Roofline 三分类与安全保险丝**：
+  - `compute_sol < 60%` 且 `memory_sol < 60%` → `underutilized`；否则 `memory_sol >= compute_sol` → `memory`，反之 → `compute`；
+  - `efficiency_pct = max(compute_sol, memory_sol)`，`>= 92.0%` 标记 `at_roofline=True`。
+- **架构 Playbook 自动切换（`gpu_specs.py`）**：按 `sm_arch` 自动注入 `sm_89`（L40S）/ `sm_90`（H800）/ `sm_80` / `sm_86` 架构约束与调优策略。
 
-### 4. `agent.py` & `llm.py`：并发策略与状态落盘
-- **Phase 1 并发模型**：`ThreadPoolExecutor(max_workers=K)` 并发等待 LLM API 返回，用一把 `threading.Lock`（`gpu_lock`）保护单卡 `spawn` 沙盒验证，既吃满 LLM 并发提速，又彻底避免多进程抢占同一张 GPU 与 Triton cache 冲突。默认「首个通过即晋级」（支持开关切换为「等齐 K 路取最快种子」）。
-- **Phase 2 迭代模型**：
-  - 缓存当前 `best_code` 的 NCU Profile（未更新 `best_code` 时不重复跑 NCU）；
-  - 提升阈值：`new_ms < best_ms * 0.99` 视为有效提升并更新 `best_code`；否则保持/回滚到 `best_code`，调用 Reflexion Prompt 生成结构化 JSON 教训写入记忆；
-  - 连续 `patience` 轮（默认 3 轮）无有效提升或达 SOL 早停阈值则结束。
-- **产物落盘**（`runs/<task>_<timestamp>/`）：
-  - `best_kernel.py`：最终最优可运行 Triton 代码；
-  - `trace.jsonl`：每轮代码路径、耗时、NCU 指标、假设、验证结果与 Reflexion 全量记录；
-  - `summary.json`：Eager vs `torch.compile` vs Phase 1 Seed vs Phase 2 Best 对比结果。
+### 4. `synthesizer.py`、`optimizer.py`、`agent.py` & `llm.py`：双阶段闭环与落盘
+- **`llm.py`**：OpenAI-compatible 流式客户端（`stream=True` + `stream_options={"include_usage": True}`，支持中途断连指数退避重试，`LlmConfig.reasoning_effort` 默认 `"high"`）。
+- **Phase 1（`synthesizer.py`）**：单流「合成 → 评测 → 修复」闭环（默认 `max_repair_rounds=5`），支持独立 CLI 与 `--out` 显式归档（`attempt_NN.py` + `best.py`）。
+- **Phase 2（`optimizer.py`）**：NCU 硬件引导迭代优化（默认 `max_rounds=5`、`patience=3`、`min_improvement_pct=1.0`、`max_repair_per_round=1`）：
+  - 择优只看 `evaluator` 实测刷 L2 `median_ms`，不限制 `kernel_count`；
+  - Roofline 早停保险丝必须同时满足 `at_roofline`、`kernel_count == 1` 且已完成至少 1 轮优化；
+  - 缓存未变最优核的 NCU 画像与诊断，失败/回滚轮触发 `reflexion` 沉淀避坑模式，全阶段输出带时间戳 `flush=True` 实时日志。
+- **端到端编排与入口（`agent.py` + `cli.py` + `__main__.py`）**：
+  - 串联 Baseline → Phase 1（或 `--init-kernel`）→ Phase 2，默认自动归档到 `runs/<task>_<timestamp>/`（含 `synthesis/`、`optimization/`、`best_kernel.py`、`trace.json`，支持 `--out` 指定根目录与 `--no-save` 完全不写盘），结束打印 Rich 加速比对照表。
 
 ---
 

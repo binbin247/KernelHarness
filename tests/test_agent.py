@@ -293,3 +293,29 @@ def test_cli_main_auto_saves_respects_no_save_and_renders_summary(
     assert "PyTorch Eager" in rendered
     assert "Triton (Phase 2 Best)" in rendered
     assert "8.00x" in rendered
+
+
+def test_cli_validates_paths_before_llm_or_gpu_init(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    task_file = tmp_path / "task.py"
+    task_file.write_text("pass\n", encoding="utf-8")
+
+    def forbid(*_a: object, **_kw: object) -> object:
+        raise AssertionError("Should not initialize LLM or GPU when paths are invalid")
+
+    monkeypatch.setattr(cli.LlmConfig, "from_env", forbid)
+    monkeypatch.setattr(cli, "probe_gpu_profile", forbid)
+
+    assert cli.main(["--task", str(tmp_path / "missing.py")]) == 1
+    assert (
+        cli.main(
+            [
+                "--task",
+                str(task_file),
+                "--init-kernel",
+                str(tmp_path / "missing_kernel.py"),
+            ]
+        )
+        == 1
+    )
