@@ -6,7 +6,6 @@ import argparse
 import ast
 import contextlib
 import csv
-import importlib.util
 import io
 import math
 import os
@@ -18,9 +17,9 @@ import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from types import ModuleType
 
-NVTX_RANGE_NAME = "nano_target"
+from nano_kernel_agent.profiler_worker import NVTX_RANGE_NAME
+
 UNDERUTILIZED_THRESHOLD = 60.0
 ROOFLINE_THRESHOLD = 92.0
 TENSOR_CORE_THRESHOLD = 5.0
@@ -292,59 +291,6 @@ def find_ncu_binary(explicit: str | None = None) -> str | None:
     return next((str(p) for p in versioned if p.is_file()), None)
 
 
-def _import_module(path: Path, module_name: str) -> ModuleType:
-    spec = importlib.util.spec_from_file_location(module_name, path)
-    if spec is None or spec.loader is None:
-        raise ImportError(f"Failed to load module from {path}")
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[module_name] = module
-    spec.loader.exec_module(module)
-    return module
-
-
-def _flush_l2_cache() -> None:
-    import torch
-
-    l2_bytes = torch.cuda.get_device_properties(0).L2_cache_size
-    flush_bytes = max(int(l2_bytes * 3), 32 * 1024 * 1024)
-    torch.empty(flush_bytes, dtype=torch.uint8, device="cuda").zero_()
-    torch.cuda.synchronize()
-
-
-def _run_worker(
-    task_path: Path, warmup: int, candidate_path: Path | None = None
-) -> None:
-    import torch
-
-    task_mod = _import_module(task_path, "_nano_prof_task")
-    torch.manual_seed(0)
-    init_inputs = list(task_mod.get_init_inputs())
-    ref_model = task_mod.Model(*init_inputs).cuda().eval()
-    inputs = [t.cuda() if torch.is_tensor(t) else t for t in task_mod.get_inputs()]
-
-    if candidate_path is not None:
-        cand_mod = _import_module(candidate_path, "_nano_prof_candidate")
-        torch.manual_seed(0)
-        target = cand_mod.ModelNew(*init_inputs).cuda().eval()
-        if ref_state := ref_model.state_dict():
-            target.load_state_dict(ref_state, strict=True)
-    else:
-        target = ref_model
-
-    with torch.no_grad():
-        for _ in range(warmup):
-            _ = target(*inputs)
-    torch.cuda.synchronize()
-
-    _flush_l2_cache()
-
-    torch.cuda.nvtx.range_push(NVTX_RANGE_NAME)
-    with torch.no_grad():
-        _ = target(*inputs)
-    torch.cuda.nvtx.range_pop()
-    torch.cuda.synchronize()
-
-
 def _run_ncu_command(
     cmd: list[str], env: dict[str, str], timeout_s: float
 ) -> str | None:
@@ -378,6 +324,7 @@ def profile_kernel(
     task_path: str | Path,
     kernel_code: str | None = None,
     warmup: int = 3,
+    seed: int = 42,
     timeout_s: float = 120.0,
     ncu_bin: str | None = None,
 ) -> ProfileResult:
@@ -390,7 +337,14 @@ def profile_kernel(
     with tempfile.TemporaryDirectory(prefix="nano_ncu_") as tmp:
         tmp_dir = Path(tmp)
         csv_path = tmp_dir / "ncu_raw.csv"
-        worker_args = ["--worker", str(task_file), "--warmup", str(warmup)]
+        worker_args = [
+            "--task",
+            str(task_file),
+            "--warmup",
+            str(warmup),
+            "--seed",
+            str(seed),
+        ]
         if kernel_code is not None:
             cand_path = tmp_dir / "candidate.py"
             cand_path.write_text(kernel_code, encoding="utf-8")
@@ -417,7 +371,7 @@ def profile_kernel(
             f"--metrics={','.join(NCU_METRIC_KEYS)}",
             sys.executable,
             "-m",
-            "nano_kernel_agent.profiler",
+            "nano_kernel_agent.profiler_worker",
             *worker_args,
         ]
         if err := _run_ncu_command(cmd, env, timeout_s):
@@ -436,27 +390,29 @@ def profile_kernel(
         return ProfileResult(profile=profile)
 
 
-def _main(argv: Sequence[str] | None = None) -> int:
+def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Profile a KernelBench task or candidate Triton ModelNew with NCU."
     )
-    parser.add_argument("task", type=Path, help="Path to KernelBench task file")
+    parser.add_argument(
+        "--task", type=Path, required=True, help="Path to KernelBench task file"
+    )
     parser.add_argument(
         "--kernel", type=Path, default=None, help="Optional candidate ModelNew file"
     )
     parser.add_argument(
         "--warmup", type=int, default=3, help="Warmup iterations before profiling"
     )
-    parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
-    ns = parser.parse_args(argv)
+    parser.add_argument("--seed", type=int, default=42, help="Torch random seed")
+    return parser.parse_args(argv)
 
-    if ns.worker:
-        _run_worker(ns.task, ns.warmup, ns.kernel)
-        return 0
+
+def _main(argv: Sequence[str] | None = None) -> int:
+    ns = _parse_args(argv)
 
     kernel_code = ns.kernel.read_text(encoding="utf-8") if ns.kernel else None
     result = profile_kernel(
-        task_path=ns.task, kernel_code=kernel_code, warmup=ns.warmup
+        task_path=ns.task, kernel_code=kernel_code, warmup=ns.warmup, seed=ns.seed
     )
     print(result.to_prompt())
     return 0 if result.ok else 1
