@@ -9,6 +9,7 @@ import csv
 import io
 import math
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -18,75 +19,21 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+from nano_kernel_agent.metric_schema import (
+    COMPUTE_SOL_KEY,
+    CYCLES_KEY,
+    MEMORY_SOL_KEY,
+    NCU_DETAIL_GROUPS,
+    NCU_METRIC_KEYS,
+    ROOFLINE_THRESHOLD,
+    TENSOR_CORE_KEY,
+    TENSOR_CORE_THRESHOLD,
+    UNDERUTILIZED_THRESHOLD,
+)
 from nano_kernel_agent.profiler_worker import NVTX_RANGE_NAME
 
-UNDERUTILIZED_THRESHOLD = 60.0
-ROOFLINE_THRESHOLD = 92.0
-TENSOR_CORE_THRESHOLD = 5.0
-
-COMPUTE_SOL_KEY = "sm__throughput.avg.pct_of_peak_sustained_elapsed"
-MEMORY_SOL_KEY = "gpu__compute_memory_throughput.avg.pct_of_peak_sustained_elapsed"
-TENSOR_CORE_KEY = "sm__pipe_tensor_cycles_active.avg.pct_of_peak_sustained_elapsed"
-CYCLES_KEY = "sm__cycles_active.avg"
-
-# Non-SOL detail sections rendered below the Roofline summary; base units enforced via
-# `ncu --print-units base` so MiB/KB formatting scales raw bytes deterministically.
-NCU_DETAIL_GROUPS: tuple[tuple[str, tuple[tuple[str, str, str], ...]], ...] = (
-    (
-        "Memory & Cache",
-        (
-            ("dram__throughput.avg.pct_of_peak_sustained_elapsed", "DRAM SOL", "%"),
-            ("dram__bytes_read.sum", "DRAM Read", "MiB"),
-            ("dram__bytes_write.sum", "DRAM Write", "MiB"),
-            ("l1tex__t_sector_hit_rate.pct", "L1 Hit", "%"),
-            ("lts__t_sector_hit_rate.pct", "L2 Hit", "%"),
-            (
-                "smsp__sass_average_data_bytes_per_sector_mem_global_op_ld.pct",
-                "Global Load Coalescing",
-                "%",
-            ),
-        ),
-    ),
-    (
-        "Occupancy & Launch Limits",
-        (
-            ("sm__warps_active.avg.pct_of_peak_sustained_active", "Active Warps", "%"),
-            ("launch__registers_per_thread", "Regs/Thread", ""),
-            ("launch__shared_mem_per_block_allocated", "SMEM/Block", "KB"),
-            ("launch__occupancy_limit_registers", "Reg Limit", "blocks/SM"),
-            ("launch__occupancy_limit_shared_mem", "SMEM Limit", "blocks/SM"),
-        ),
-    ),
-    (
-        "Warp Stalls",
-        (
-            (
-                "smsp__warp_issue_stalled_long_scoreboard_per_warp_active.pct",
-                "Long Scoreboard (DRAM)",
-                "%",
-            ),
-            (
-                "smsp__warp_issue_stalled_short_scoreboard_per_warp_active.pct",
-                "Short Scoreboard (SMEM/L1)",
-                "%",
-            ),
-            (
-                "smsp__warp_issue_stalled_barrier_per_warp_active.pct",
-                "Barrier",
-                "%",
-            ),
-        ),
-    ),
-)
-
-NCU_METRIC_KEYS: tuple[str, ...] = (
-    COMPUTE_SOL_KEY,
-    MEMORY_SOL_KEY,
-    TENSOR_CORE_KEY,
-    CYCLES_KEY,
-    *(key for _, items in NCU_DETAIL_GROUPS for key, _, _ in items),
-)
-
+DEFAULT_CSV_DIR = Path("runs") / "ncu"
+_ROUND_RE = re.compile(r"_round_(\d+)\.csv$")
 _PERM_MARKERS = ("ERR_NVGPUCTRPERM", "profiling permissions", "requires root")
 
 
@@ -139,11 +86,11 @@ class KernelProfile:
                 f"| At Roofline: {'Yes' if self.at_roofline else 'No'}"
             ),
         ]
-        for section, items in NCU_DETAIL_GROUPS:
+        for section, specs in NCU_DETAIL_GROUPS:
             formatted = [
-                f"{label}={_format_metric(self.metrics[key], unit)}"
-                for key, label, unit in items
-                if key in self.metrics
+                f"{spec.label}={_format_metric(self.metrics[spec.key], spec.unit)}"
+                for spec in specs
+                if spec.key in self.metrics
             ]
             if formatted:
                 lines.append(f"- {section}: {', '.join(formatted)}")
@@ -156,6 +103,7 @@ class ProfileResult:
 
     profile: KernelProfile | None = None
     error: str = ""
+    csv_path: Path | None = None
 
     @property
     def ok(self) -> bool:
@@ -276,6 +224,16 @@ def parse_ncu_raw_csv(
     )
 
 
+def next_round_csv_path(task_name: str, output_dir: Path = DEFAULT_CSV_DIR) -> Path:
+    """Return the next non-colliding per-round CSV path under `output_dir`."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    max_round = 0
+    for path in output_dir.glob(f"{task_name}_round_*.csv"):
+        if match := _ROUND_RE.search(path.name):
+            max_round = max(max_round, int(match.group(1)))
+    return (output_dir / f"{task_name}_round_{max_round + 1:03d}.csv").resolve()
+
+
 def find_ncu_binary(explicit: str | None = None) -> str | None:
     """Locate the Nsight Compute CLI binary."""
     if explicit:
@@ -327,6 +285,7 @@ def profile_kernel(
     seed: int = 42,
     timeout_s: float = 120.0,
     ncu_bin: str | None = None,
+    csv_path: str | Path | None = None,
 ) -> ProfileResult:
     """Profile a reference or candidate Triton `ModelNew` kernel with NCU."""
     if (resolved_ncu := find_ncu_binary(ncu_bin)) is None:
@@ -334,9 +293,14 @@ def profile_kernel(
     if not (task_file := Path(task_path).resolve()).is_file():
         return ProfileResult(error=f"Task file not found: {task_file}")
 
+    if csv_path is not None:
+        out_csv = Path(csv_path).resolve()
+        out_csv.parent.mkdir(parents=True, exist_ok=True)
+    else:
+        out_csv = next_round_csv_path(task_file.stem)
+
     with tempfile.TemporaryDirectory(prefix="nano_ncu_") as tmp:
         tmp_dir = Path(tmp)
-        csv_path = tmp_dir / "ncu_raw.csv"
         worker_args = [
             "--task",
             str(task_file),
@@ -367,7 +331,7 @@ def profile_kernel(
             "--nvtx",
             "--nvtx-include",
             f"{NVTX_RANGE_NAME}/",
-            f"--log-file={csv_path}",
+            f"--log-file={out_csv}",
             f"--metrics={','.join(NCU_METRIC_KEYS)}",
             sys.executable,
             "-m",
@@ -376,18 +340,18 @@ def profile_kernel(
         ]
         if err := _run_ncu_command(cmd, env, timeout_s):
             return ProfileResult(error=err)
-        if not csv_path.is_file():
+        if not out_csv.is_file():
             return ProfileResult(error="NCU exited 0 without creating CSV")
 
         try:
             targets = extract_triton_kernel_names(kernel_code) if kernel_code else ()
             profile = parse_ncu_raw_csv(
-                csv_path.read_text(encoding="utf-8", errors="replace"),
+                out_csv.read_text(encoding="utf-8", errors="replace"),
                 target_kernels=targets,
             )
         except ValueError as exc:
             return ProfileResult(error=str(exc))
-        return ProfileResult(profile=profile)
+        return ProfileResult(profile=profile, csv_path=out_csv)
 
 
 def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
@@ -404,6 +368,12 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--warmup", type=int, default=3, help="Warmup iterations before profiling"
     )
     parser.add_argument("--seed", type=int, default=42, help="Torch random seed")
+    parser.add_argument(
+        "--csv-path",
+        type=Path,
+        default=None,
+        help="Output NCU CSV path (default: runs/ncu/<task>_round_NNN.csv)",
+    )
     return parser.parse_args(argv)
 
 
@@ -412,9 +382,15 @@ def _main(argv: Sequence[str] | None = None) -> int:
 
     kernel_code = ns.kernel.read_text(encoding="utf-8") if ns.kernel else None
     result = profile_kernel(
-        task_path=ns.task, kernel_code=kernel_code, warmup=ns.warmup, seed=ns.seed
+        task_path=ns.task,
+        kernel_code=kernel_code,
+        warmup=ns.warmup,
+        seed=ns.seed,
+        csv_path=ns.csv_path,
     )
     print(result.to_prompt())
+    if result.csv_path is not None:
+        print(f"- Saved CSV: {result.csv_path}", file=sys.stderr)
     return 0 if result.ok else 1
 
 

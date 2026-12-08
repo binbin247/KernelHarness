@@ -9,14 +9,17 @@ from pathlib import Path
 import pytest
 
 from nano_kernel_agent import profiler
-from nano_kernel_agent.profiler import (
+from nano_kernel_agent.metric_schema import (
     COMPUTE_SOL_KEY,
     CYCLES_KEY,
     MEMORY_SOL_KEY,
     TENSOR_CORE_KEY,
+)
+from nano_kernel_agent.profiler import (
     ProfileResult,
     classify_bottleneck,
     extract_triton_kernel_names,
+    next_round_csv_path,
     parse_ncu_raw_csv,
     profile_kernel,
 )
@@ -134,7 +137,7 @@ def test_profile_kernel_graceful_fallbacks(
             return ("", "==ERROR== ERR_NVGPUCTRPERM: insufficient permissions")
 
     monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: FakePermProc())
-    perm_res = profile_kernel(task_path=task_file)
+    perm_res = profile_kernel(task_path=task_file, csv_path=tmp_path / "perm.csv")
     assert not perm_res.ok and "ERR_NVGPUCTRPERM" in perm_res.error
 
     killed: list[int] = []
@@ -155,6 +158,20 @@ def test_profile_kernel_graceful_fallbacks(
     monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: FakeTimeoutProc())
     monkeypatch.setattr(os, "getpgid", lambda pid: pid)
     monkeypatch.setattr(os, "killpg", lambda pgid, _sig: killed.append(pgid))
-    timeout_res = profile_kernel(task_path=task_file, timeout_s=5.0)
+    timeout_res = profile_kernel(
+        task_path=task_file, timeout_s=5.0, csv_path=tmp_path / "to.csv"
+    )
     assert timeout_res == ProfileResult(error="NCU timed out after 5s")
     assert killed == [888]
+
+
+def test_next_round_csv_path_increments_without_colliding(tmp_path: Path) -> None:
+    p1 = next_round_csv_path("add_rmsnorm", output_dir=tmp_path)
+    assert p1.name == "add_rmsnorm_round_001.csv"
+    p1.write_text("dummy", encoding="utf-8")
+
+    # Simulate a gap (round 001 deleted, round 003 exists) -> next must be 004
+    (tmp_path / "add_rmsnorm_round_003.csv").write_text("dummy", encoding="utf-8")
+    p1.unlink()
+    p_next = next_round_csv_path("add_rmsnorm", output_dir=tmp_path)
+    assert p_next.name == "add_rmsnorm_round_004.csv"
