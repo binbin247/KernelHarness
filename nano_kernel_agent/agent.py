@@ -186,52 +186,31 @@ def _write_artifacts(run_dir: Path | None, result: AgentResult) -> None:
     )
 
 
-def _prepare_initial_kernel(
+def _load_initial_kernel(
     *,
     task_file: Path,
-    init_file: Path | None,
-    llm: LlmClient,
-    profile: GpuProfile,
+    init_file: Path,
     cfg: AgentConfig,
-    run_dir: Path | None,
     emit: Callable[[str], None],
-    on_synth_attempt: Callable[[AttemptRecord], None] | None,
-) -> tuple[SynthesisResult | None, str, float | None]:
-    """Load an existing initial kernel or run Phase 1 synthesis.
+) -> tuple[str, float | None]:
+    """Read a user-provided Triton kernel and evaluate it when Phase 2 is skipped."""
+    emit(f"[phase 1] skipped; loaded initial kernel from {init_file.name}")
+    initial_code = init_file.read_text(encoding="utf-8")
+    if cfg.optimization.max_rounds > 0:
+        return (initial_code, None)
 
-    Returns `(synthesis_result, initial_code, initial_ms)`.
-    """
-    if init_file is not None:
-        emit(f"[phase 1] skipped; loaded initial kernel from {init_file.name}")
-        initial_code = init_file.read_text(encoding="utf-8")
-        initial_ms: float | None = None
-        if cfg.optimization.max_rounds == 0:
-            emit("[phase 1] evaluating provided initial kernel...")
-            ev = evaluate_kernel(
-                task_path=task_file,
-                kernel_code=initial_code,
-                seeds=cfg.synthesis.eval_seeds,
-                atol=cfg.synthesis.atol,
-                rtol=cfg.synthesis.rtol,
-                warmup=cfg.synthesis.eval_warmup,
-                repeat=cfg.synthesis.eval_repeat,
-                timeout_s=cfg.synthesis.eval_timeout_s,
-            )
-            initial_ms = ev.median_ms if ev.passed else None
-        return (None, initial_code, initial_ms)
-
-    emit("[phase 1] synthesizing initial Triton kernel...")
-    synthesis = synthesize_kernel(
+    emit("[phase 1] evaluating provided initial kernel...")
+    ev = evaluate_kernel(
         task_path=task_file,
-        llm=llm,
-        gpu_profile=profile,
-        config=cfg.synthesis,
-        output_dir=run_dir / "synthesis" if run_dir is not None else None,
-        on_attempt=on_synth_attempt,
+        kernel_code=initial_code,
+        seeds=cfg.synthesis.eval_seeds,
+        atol=cfg.synthesis.atol,
+        rtol=cfg.synthesis.rtol,
+        warmup=cfg.synthesis.eval_warmup,
+        repeat=cfg.synthesis.eval_repeat,
+        timeout_s=cfg.synthesis.eval_timeout_s,
     )
-    if not synthesis.passed:
-        return (synthesis, "", None)
-    return (synthesis, synthesis.code, synthesis.eval_result.median_ms)
+    return (initial_code, ev.median_ms if ev.passed else None)
 
 
 def run_agent(
@@ -303,31 +282,41 @@ def run_agent(
     emit(f"[baseline] Eager={baseline.eager_ms:.3f} ms | torch.compile={compile_str}")
 
     # Stage 1: Phase 1 synthesis (or load user-provided initial kernel)
-    synthesis, initial_code, initial_ms = _prepare_initial_kernel(
-        task_file=task_file,
-        init_file=init_file,
-        llm=llm,
-        profile=profile,
-        cfg=cfg,
-        run_dir=run_dir,
-        emit=emit,
-        on_synth_attempt=on_synth_attempt,
-    )
-    if synthesis is not None and not synthesis.passed:
-        result = AgentResult(
-            task_name=task_file.stem,
-            task_path=task_file,
-            gpu_profile=profile,
-            baseline=baseline,
-            synthesis=synthesis,
-            optimization=None,
-            best_code="",
-            best_ms=None,
-            llm_usage=llm.total_usage,
-            output_dir=run_dir,
+    synthesis: SynthesisResult | None = None
+    if init_file is not None:
+        initial_code, initial_ms = _load_initial_kernel(
+            task_file=task_file,
+            init_file=init_file,
+            cfg=cfg,
+            emit=emit,
         )
-        _write_artifacts(run_dir, result)
-        return result
+    else:
+        emit("[phase 1] synthesizing initial Triton kernel...")
+        synthesis = synthesize_kernel(
+            task_path=task_file,
+            llm=llm,
+            gpu_profile=profile,
+            config=cfg.synthesis,
+            output_dir=run_dir / "synthesis" if run_dir is not None else None,
+            on_attempt=on_synth_attempt,
+        )
+        if not synthesis.passed:
+            result = AgentResult(
+                task_name=task_file.stem,
+                task_path=task_file,
+                gpu_profile=profile,
+                baseline=baseline,
+                synthesis=synthesis,
+                optimization=None,
+                best_code="",
+                best_ms=None,
+                llm_usage=llm.total_usage,
+                output_dir=run_dir,
+            )
+            _write_artifacts(run_dir, result)
+            return result
+        initial_code = synthesis.code
+        initial_ms = synthesis.eval_result.median_ms
 
     # Stage 2: Phase 2 NCU-guided Roofline optimization
     optimization: OptimizationResult | None = None
