@@ -258,6 +258,124 @@ def _evaluate_with_repair(
     return (code, eval_res)
 
 
+def _profile_and_diagnose(
+    *,
+    task_file: Path,
+    kernel_code: str,
+    llm: LlmClient,
+    system_prompt: str,
+    gpu_prompt: str,
+    cfg: OptimizationConfig,
+    round_idx: int,
+    completed_rounds: int,
+    run_dir: Path | None,
+    emit: Callable[[str], None],
+) -> tuple[ProfileResult, BottleneckDiagnosis | None, bool]:
+    """Run NCU profiling, check Roofline fuse, and diagnose if continuing."""
+    csv_path = (
+        run_dir / f"round_{round_idx:02d}_ncu.csv" if run_dir is not None else None
+    )
+    emit(f"[round {round_idx}] profiling current best with NCU...")
+    prof = profile_kernel(
+        task_path=task_file,
+        kernel_code=kernel_code,
+        warmup=cfg.profile_warmup,
+        timeout_s=cfg.profile_timeout_s,
+        csv_path=csv_path,
+    )
+    if prof.ok and prof.profile is not None:
+        kp = prof.profile
+        emit(
+            f"[round {round_idx}] profiled: {kp.bottleneck.upper()} "
+            f"{kp.efficiency_pct:.1f}% SOL, kernels={kp.kernel_count}"
+        )
+    else:
+        emit(f"[round {round_idx}] profiling unavailable: {prof.error}")
+
+    if _should_stop_at_roofline(prof, completed_rounds):
+        return (prof, None, True)
+
+    if not prof.ok:
+        return (prof, None, False)
+
+    emit(f"[round {round_idx}] diagnosing bottleneck with LLM...")
+    diagnosis = _diagnose_kernel(
+        llm=llm,
+        system_prompt=system_prompt,
+        gpu_prompt=gpu_prompt,
+        profile_report=prof.to_prompt(),
+        kernel_code=kernel_code,
+    )
+    if diagnosis is not None:
+        emit(
+            f"[round {round_idx}] diagnosis [{diagnosis.category}]: {diagnosis.summary}"
+        )
+    return (prof, diagnosis, False)
+
+
+def _propose_and_evaluate(
+    *,
+    task_file: Path,
+    ref_source: str,
+    gpu_prompt: str,
+    system_prompt: str,
+    best_code: str,
+    best_ms: float,
+    baseline_ms: float,
+    profile_report: str,
+    diagnosis: BottleneckDiagnosis | None,
+    rounds: Sequence[OptRoundRecord],
+    reflexions: Sequence[Reflexion],
+    llm: LlmClient,
+    cfg: OptimizationConfig,
+    round_idx: int,
+    run_dir: Path | None,
+    emit: Callable[[str], None],
+) -> tuple[str, str, EvaluationResult]:
+    """Generate one candidate, evaluate with optional repair, and archive."""
+    opt_prompt = render_prompt(
+        "optimize",
+        {
+            "gpu_prompt": gpu_prompt,
+            "ref_source": ref_source,
+            "best_ms": best_ms,
+            "baseline_ms": baseline_ms,
+            "best_code": best_code,
+            "profile_report": profile_report,
+            "diagnosis": diagnosis.to_prompt() if diagnosis else "",
+            "attempt_history": _format_attempt_history(rounds),
+            "reflexion_summary": format_reflexions(reflexions),
+        },
+    )
+
+    hypothesis = ""
+    cand_code = ""
+    emit(f"[round {round_idx}] optimizing kernel with LLM...")
+    try:
+        opt_resp = llm.complete(opt_prompt, system_prompt=system_prompt)
+        hypothesis = extract_hypothesis(opt_resp.text)
+        cand_code = extract_python_code(opt_resp.text)
+        cand_code, eval_res = _evaluate_with_repair(
+            task_file=task_file,
+            cand_code=cand_code,
+            llm=llm,
+            system_prompt=system_prompt,
+            gpu_prompt=gpu_prompt,
+            ref_source=ref_source,
+            cfg=cfg,
+            round_idx=round_idx,
+            emit=emit,
+        )
+    except CodeExtractionError as exc:
+        eval_res = EvaluationResult(passed=False, stage="extract", error=str(exc))
+    except Exception as exc:
+        eval_res = EvaluationResult(passed=False, stage="llm", error=str(exc))
+
+    if run_dir is not None and cand_code:
+        _save_code(run_dir / f"round_{round_idx:02d}.py", cand_code)
+    return (hypothesis, cand_code, eval_res)
+
+
 def optimize_kernel(
     *,
     task_path: str | Path,
@@ -323,46 +441,21 @@ def optimize_kernel(
 
     for round_idx in range(1, cfg.max_rounds + 1):
         if need_reprofile:
-            csv_path = (
-                run_dir / f"round_{round_idx:02d}_ncu.csv"
-                if run_dir is not None
-                else None
-            )
-            emit(f"[round {round_idx}] profiling current best with NCU...")
-            best_profile = profile_kernel(
-                task_path=task_file,
+            best_profile, best_diagnosis, stop_now = _profile_and_diagnose(
+                task_file=task_file,
                 kernel_code=best_code,
-                warmup=cfg.profile_warmup,
-                timeout_s=cfg.profile_timeout_s,
-                csv_path=csv_path,
+                llm=llm,
+                system_prompt=system_prompt,
+                gpu_prompt=gpu_prompt,
+                cfg=cfg,
+                round_idx=round_idx,
+                completed_rounds=len(rounds),
+                run_dir=run_dir,
+                emit=emit,
             )
-            if best_profile.ok and best_profile.profile is not None:
-                kp = best_profile.profile
-                emit(
-                    f"[round {round_idx}] profiled: {kp.bottleneck.upper()} "
-                    f"{kp.efficiency_pct:.1f}% SOL, kernels={kp.kernel_count}"
-                )
-            else:
-                emit(f"[round {round_idx}] profiling unavailable: {best_profile.error}")
-            if _should_stop_at_roofline(best_profile, len(rounds)):
+            if stop_now:
                 stop_reason = "at_roofline"
                 break
-            if best_profile.ok:
-                emit(f"[round {round_idx}] diagnosing bottleneck with LLM...")
-                best_diagnosis = _diagnose_kernel(
-                    llm=llm,
-                    system_prompt=system_prompt,
-                    gpu_prompt=gpu_prompt,
-                    profile_report=best_profile.to_prompt(),
-                    kernel_code=best_code,
-                )
-                if best_diagnosis is not None:
-                    emit(
-                        f"[round {round_idx}] diagnosis "
-                        f"[{best_diagnosis.category}]: {best_diagnosis.summary}"
-                    )
-            else:
-                best_diagnosis = None
             need_reprofile = False
         elif _should_stop_at_roofline(best_profile, len(rounds)):
             stop_reason = "at_roofline"
@@ -373,58 +466,35 @@ def optimize_kernel(
             if best_profile is not None
             else "NCU profiling unavailable"
         )
-        opt_prompt = render_prompt(
-            "optimize",
-            {
-                "gpu_prompt": gpu_prompt,
-                "ref_source": ref_source,
-                "best_ms": best_ms,
-                "baseline_ms": ref_baseline_ms,
-                "best_code": best_code,
-                "profile_report": profile_report,
-                "diagnosis": best_diagnosis.to_prompt() if best_diagnosis else "",
-                "attempt_history": _format_attempt_history(rounds),
-                "reflexion_summary": format_reflexions(reflexions),
-            },
+        hypothesis, cand_code, eval_res = _propose_and_evaluate(
+            task_file=task_file,
+            ref_source=ref_source,
+            gpu_prompt=gpu_prompt,
+            system_prompt=system_prompt,
+            best_code=best_code,
+            best_ms=best_ms,
+            baseline_ms=ref_baseline_ms,
+            profile_report=profile_report,
+            diagnosis=best_diagnosis,
+            rounds=rounds,
+            reflexions=reflexions,
+            llm=llm,
+            cfg=cfg,
+            round_idx=round_idx,
+            run_dir=run_dir,
+            emit=emit,
         )
 
         before_ms = best_ms
-        hypothesis = ""
-        cand_code = ""
-        emit(f"[round {round_idx}] optimizing kernel with LLM...")
-        try:
-            opt_resp = llm.complete(opt_prompt, system_prompt=system_prompt)
-            hypothesis = extract_hypothesis(opt_resp.text)
-            cand_code = extract_python_code(opt_resp.text)
-            cand_code, eval_res = _evaluate_with_repair(
-                task_file=task_file,
-                cand_code=cand_code,
-                llm=llm,
-                system_prompt=system_prompt,
-                gpu_prompt=gpu_prompt,
-                ref_source=ref_source,
-                cfg=cfg,
-                round_idx=round_idx,
-                emit=emit,
-            )
-        except CodeExtractionError as exc:
-            eval_res = EvaluationResult(passed=False, stage="extract", error=str(exc))
-        except Exception as exc:
-            eval_res = EvaluationResult(passed=False, stage="llm", error=str(exc))
-
-        if run_dir is not None and cand_code:
-            _save_code(run_dir / f"round_{round_idx:02d}.py", cand_code)
-
         after_ms = eval_res.median_ms if eval_res.passed else None
-        threshold_ms = before_ms * (1.0 - cfg.min_improvement_pct / 100.0)
-        accepted = after_ms is not None and after_ms < threshold_ms
+        accepted = after_ms is not None and after_ms < before_ms * (
+            1.0 - cfg.min_improvement_pct / 100.0
+        )
 
         reflexion: Reflexion | None = None
         if accepted and after_ms is not None:
-            best_code = cand_code
-            best_ms = after_ms
-            need_reprofile = True
-            stale_rounds = 0
+            best_code, best_ms = cand_code, after_ms
+            need_reprofile, stale_rounds = True, 0
             if run_dir is not None:
                 _save_code(run_dir / "best.py", best_code)
         else:
