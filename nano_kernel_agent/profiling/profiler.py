@@ -20,15 +20,16 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from nano_kernel_agent.profiling.metric_schema import (
-    COMPUTE_SOL_KEY,
-    CYCLES_KEY,
-    MEMORY_SOL_KEY,
+    COMPUTE_SOL,
+    MEMORY_SOL,
     NCU_DETAIL_GROUPS,
     NCU_METRIC_KEYS,
     ROOFLINE_THRESHOLD,
-    TENSOR_CORE_KEY,
+    SM_CYCLES,
+    TENSOR_CORE,
     TENSOR_CORE_THRESHOLD,
     UNDERUTILIZED_THRESHOLD,
+    MetricSpec,
 )
 from nano_kernel_agent.profiling.profiler_worker import NVTX_RANGE_NAME
 
@@ -44,7 +45,13 @@ def _format_metric(value: float, unit: str) -> str:
         return f"{value / 1024:.1f} KB"
     if unit == "%":
         return f"{value:.1f}%"
+    if unit == "cycles":
+        return f"{value:,.0f}"
     return f"{value:g} {unit}".rstrip()
+
+
+def _format_spec(spec: MetricSpec, value: float) -> str:
+    return f"{spec.label}={_format_metric(value, spec.unit)}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,10 +72,16 @@ class KernelProfile:
 
     def to_prompt(self) -> str:
         """Render concise hardware profiling facts for diagnosis/optimization."""
-        cycles = self.metrics.get(CYCLES_KEY)
-        cycles_str = f", SM cycles={cycles:,.0f}" if cycles is not None else ""
-        tc_pct = self.metrics.get(TENSOR_CORE_KEY, 0.0)
-        tc_status = f"Active ({tc_pct:.1f}%)" if self.uses_tensor_cores else "Inactive"
+        cycles = self.metrics.get(SM_CYCLES.key)
+        cycles_str = (
+            f", {_format_spec(SM_CYCLES, cycles)}" if cycles is not None else ""
+        )
+        tc_pct = self.metrics.get(TENSOR_CORE.key, 0.0)
+        tc_status = (
+            f"Active ({_format_metric(tc_pct, TENSOR_CORE.unit)})"
+            if self.uses_tensor_cores
+            else "Inactive"
+        )
         lines = [
             f"- Dominant Kernel: `{self.kernel_name}`",
             (
@@ -78,17 +91,17 @@ class KernelProfile:
             (
                 f"- Roofline: bottleneck={self.bottleneck.upper()}, "
                 f"efficiency={self.efficiency_pct:.1f}% "
-                f"(Compute SOL={self.compute_sol_pct:.1f}%, "
-                f"Memory SOL={self.memory_sol_pct:.1f}%)"
+                f"({_format_spec(COMPUTE_SOL, self.compute_sol_pct)}, "
+                f"{_format_spec(MEMORY_SOL, self.memory_sol_pct)})"
             ),
             (
-                f"- Tensor Cores: {tc_status} "
+                f"- {TENSOR_CORE.label}: {tc_status} "
                 f"| At Roofline: {'Yes' if self.at_roofline else 'No'}"
             ),
         ]
         for section, specs in NCU_DETAIL_GROUPS:
             formatted = [
-                f"{spec.label}={_format_metric(self.metrics[spec.key], spec.unit)}"
+                _format_spec(spec, self.metrics[spec.key])
                 for spec in specs
                 if spec.key in self.metrics
             ]
@@ -192,17 +205,17 @@ def parse_ncu_raw_csv(
             candidates = matched
 
     dominant = max(
-        candidates, key=lambda row: _parse_float(row.get(CYCLES_KEY)) or -1.0
+        candidates, key=lambda row: _parse_float(row.get(SM_CYCLES.key)) or -1.0
     )
     metrics = {
         key: val
         for key in NCU_METRIC_KEYS
         if (val := _parse_float(dominant.get(key))) is not None
     }
-    compute_sol = metrics.get(COMPUTE_SOL_KEY, 0.0)
-    memory_sol = metrics.get(MEMORY_SOL_KEY, 0.0)
+    compute_sol = metrics.get(COMPUTE_SOL.key, 0.0)
+    memory_sol = metrics.get(MEMORY_SOL.key, 0.0)
     efficiency = max(compute_sol, memory_sol)
-    if COMPUTE_SOL_KEY not in metrics and MEMORY_SOL_KEY not in metrics:
+    if COMPUTE_SOL.key not in metrics and MEMORY_SOL.key not in metrics:
         bottleneck = "unknown"
     else:
         bottleneck = classify_bottleneck(
@@ -219,7 +232,7 @@ def parse_ncu_raw_csv(
         efficiency_pct=efficiency,
         bottleneck=bottleneck,
         at_roofline=efficiency >= roofline_threshold,
-        uses_tensor_cores=metrics.get(TENSOR_CORE_KEY, 0.0) >= TENSOR_CORE_THRESHOLD,
+        uses_tensor_cores=metrics.get(TENSOR_CORE.key, 0.0) >= TENSOR_CORE_THRESHOLD,
         metrics=metrics,
     )
 

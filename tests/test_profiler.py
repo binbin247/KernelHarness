@@ -1,4 +1,4 @@
-"""Offline unit tests for nano_kernel_agent.profiler."""
+"""Offline unit tests for nano_kernel_agent.profiling."""
 
 from __future__ import annotations
 
@@ -10,10 +10,12 @@ import pytest
 
 from nano_kernel_agent.profiling import profiler
 from nano_kernel_agent.profiling.metric_schema import (
-    COMPUTE_SOL_KEY,
-    CYCLES_KEY,
-    MEMORY_SOL_KEY,
-    TENSOR_CORE_KEY,
+    COMPUTE_SOL,
+    MEMORY_SOL,
+    NCU_ALL_METRICS,
+    NCU_METRIC_KEYS,
+    SM_CYCLES,
+    TENSOR_CORE,
 )
 from nano_kernel_agent.profiling.profiler import (
     ProfileResult,
@@ -23,6 +25,11 @@ from nano_kernel_agent.profiling.profiler import (
     parse_ncu_raw_csv,
     profile_kernel,
 )
+
+
+def test_metric_schema_is_unified_and_unique() -> None:
+    assert len(NCU_ALL_METRICS) == len(NCU_METRIC_KEYS) == 18
+    assert len(set(NCU_METRIC_KEYS)) == 18
 
 
 def test_extract_triton_kernel_names() -> None:
@@ -56,14 +63,18 @@ def test_classify_bottleneck_and_roofline_edge_cases() -> None:
     assert prof.bottleneck == "unknown" and not prof.at_roofline
 
     tc_csv = (
-        f'"ID","Kernel Name","{COMPUTE_SOL_KEY}",'
-        f'"{MEMORY_SOL_KEY}","{TENSOR_CORE_KEY}"\n'
+        f'"ID","Kernel Name","{COMPUTE_SOL.key}",'
+        f'"{MEMORY_SOL.key}","{TENSOR_CORE.key}"\n'
         '"","","%","%","%"\n'
         '"0","gemm","92.5","35.0","86.0"\n'
     )
     tc_prof = parse_ncu_raw_csv(tc_csv)
     assert tc_prof.bottleneck == "compute"
     assert tc_prof.at_roofline and tc_prof.uses_tensor_cores
+    tc_prompt = tc_prof.to_prompt()
+    assert "Compute SOL=92.5%" in tc_prompt
+    assert "Memory SOL=35.0%" in tc_prompt
+    assert "Tensor Cores: Active (86.0%)" in tc_prompt
 
 
 def test_parse_ncu_raw_csv_handles_preamble_commas_units_and_filtering() -> None:
@@ -73,8 +84,8 @@ def test_parse_ncu_raw_csv_handles_preamble_commas_units_and_filtering() -> None
             "==PROF== Disconnected from process 12345",
             (
                 '"ID","Kernel Name","Block Size","Grid Size",'
-                f'"{COMPUTE_SOL_KEY}","{MEMORY_SOL_KEY}","{TENSOR_CORE_KEY}",'
-                f'"{CYCLES_KEY}","dram__bytes_read.sum","dram__bytes_write.sum",'
+                f'"{COMPUTE_SOL.key}","{MEMORY_SOL.key}","{TENSOR_CORE.key}",'
+                f'"{SM_CYCLES.key}","dram__bytes_read.sum","dram__bytes_write.sum",'
                 '"launch__shared_mem_per_block_allocated"'
             ),
             '"","","","","%","%","%","cycle","byte","byte","byte/block"',
@@ -102,9 +113,11 @@ def test_parse_ncu_raw_csv_handles_preamble_commas_units_and_filtering() -> None
     assert profile.metrics["launch__shared_mem_per_block_allocated"] == 32768.0
 
     prompt = profile.to_prompt()
+    assert "SM cycles=850,500" in prompt
     assert "1024.00 MiB" in prompt
     assert "32.0 KB" in prompt
     assert "kernels in forward=3" in prompt
+    assert "Tensor Cores: Inactive" in prompt
     assert prompt.count("Compute SOL=") == 1
 
     with pytest.raises(ValueError, match="header"):

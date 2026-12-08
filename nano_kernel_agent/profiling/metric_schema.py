@@ -8,11 +8,6 @@ UNDERUTILIZED_THRESHOLD = 60.0
 ROOFLINE_THRESHOLD = 92.0
 TENSOR_CORE_THRESHOLD = 5.0
 
-COMPUTE_SOL_KEY = "sm__throughput.avg.pct_of_peak_sustained_elapsed"
-MEMORY_SOL_KEY = "gpu__compute_memory_throughput.avg.pct_of_peak_sustained_elapsed"
-TENSOR_CORE_KEY = "sm__pipe_tensor_cycles_active.avg.pct_of_peak_sustained_elapsed"
-CYCLES_KEY = "sm__cycles_active.avg"
-
 
 @dataclass(frozen=True, slots=True)
 class MetricSpec:
@@ -22,6 +17,34 @@ class MetricSpec:
     label: str
     unit: str = ""
 
+
+COMPUTE_SOL = MetricSpec(
+    "sm__throughput.avg.pct_of_peak_sustained_elapsed",
+    "Compute SOL",
+    "%",
+)
+MEMORY_SOL = MetricSpec(
+    "gpu__compute_memory_throughput.avg.pct_of_peak_sustained_elapsed",
+    "Memory SOL",
+    "%",
+)
+TENSOR_CORE = MetricSpec(
+    "sm__pipe_tensor_cycles_active.avg.pct_of_peak_sustained_elapsed",
+    "Tensor Cores",
+    "%",
+)
+SM_CYCLES = MetricSpec(
+    "sm__cycles_active.avg",
+    "SM cycles",
+    "cycles",
+)
+
+NCU_CORE_METRICS: tuple[MetricSpec, ...] = (
+    COMPUTE_SOL,
+    MEMORY_SOL,
+    TENSOR_CORE,
+    SM_CYCLES,
+)
 
 # Non-SOL detail sections rendered below the Roofline summary; base units enforced via
 # `ncu --print-units base` so MiB/KB formatting scales raw bytes deterministically.
@@ -113,10 +136,9 @@ NCU_DETAIL_GROUPS: tuple[tuple[str, tuple[MetricSpec, ...]], ...] = (
     ),
 )
 
-NCU_METRIC_KEYS: tuple[str, ...] = (
-    COMPUTE_SOL_KEY,
-    MEMORY_SOL_KEY,
-    TENSOR_CORE_KEY,
-    CYCLES_KEY,
-    *(spec.key for _, specs in NCU_DETAIL_GROUPS for spec in specs),
+NCU_ALL_METRICS: tuple[MetricSpec, ...] = (
+    *NCU_CORE_METRICS,
+    *(spec for _, specs in NCU_DETAIL_GROUPS for spec in specs),
 )
+
+NCU_METRIC_KEYS: tuple[str, ...] = tuple(spec.key for spec in NCU_ALL_METRICS)
