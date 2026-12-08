@@ -3,10 +3,15 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
+import re
 import sys
-from collections.abc import Sequence
+import threading
+import traceback
+from collections.abc import Iterable, Iterator, Sequence
 from datetime import datetime
 from pathlib import Path
+from typing import TextIO
 
 from rich.console import Console
 from rich.table import Table
@@ -31,6 +36,96 @@ from nano_kernel_agent.synthesizer import (
     configure_utf8_stdio,
     format_attempt,
 )
+
+_ANSI_ESCAPE_RE = re.compile(
+    r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))"
+)
+
+
+class _TeeStream:
+    """Mirror writes to the original stream and a UTF-8 log file without ANSI codes."""
+
+    def __init__(
+        self,
+        console: TextIO,
+        log_file: TextIO,
+        lock: threading.Lock,
+    ) -> None:
+        self._console = console
+        self._log = log_file
+        self._lock = lock
+
+    def write(self, data: str) -> int:
+        n = self._console.write(data)
+        if data:
+            clean = _ANSI_ESCAPE_RE.sub("", data)
+            with self._lock:
+                self._log.write(clean)
+                self._log.flush()
+        return n
+
+    def writelines(self, lines: Iterable[str]) -> None:
+        for line in lines:
+            self.write(line)
+
+    def flush(self) -> None:
+        self._console.flush()
+        with self._lock:
+            self._log.flush()
+
+    def isatty(self) -> bool:
+        return self._console.isatty()
+
+    def fileno(self) -> int:
+        return self._console.fileno()
+
+    def writable(self) -> bool:
+        return True
+
+    def readable(self) -> bool:
+        return False
+
+    def seekable(self) -> bool:
+        return False
+
+    @property
+    def encoding(self) -> str:
+        return getattr(self._console, "encoding", None) or "utf-8"
+
+    @property
+    def errors(self) -> str | None:
+        return getattr(self._console, "errors", None)
+
+    @property
+    def closed(self) -> bool:
+        return self._console.closed
+
+
+@contextlib.contextmanager
+def _capture_run_log(run_dir: Path | None) -> Iterator[None]:
+    """Tee stdout and stderr to `<run_dir>/run.log` while `run_dir` is enabled."""
+    if run_dir is None:
+        yield
+        return
+
+    run_dir.mkdir(parents=True, exist_ok=True)
+    log_path = run_dir / "run.log"
+    lock = threading.Lock()
+    with log_path.open("w", encoding="utf-8") as log_file:
+        tee_out = _TeeStream(sys.stdout, log_file, lock)
+        tee_err = _TeeStream(sys.stderr, log_file, lock)
+        with (
+            contextlib.redirect_stdout(tee_out),  # type: ignore[type-var]
+            contextlib.redirect_stderr(tee_err),  # type: ignore[type-var]
+        ):
+            try:
+                yield
+            except BaseException as exc:
+                if not isinstance(exc, SystemExit):
+                    with lock:
+                        log_file.write(traceback.format_exc())
+                        log_file.flush()
+                raise
 
 
 def _print_status(msg: str) -> None:
@@ -156,15 +251,33 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--warmup", type=int, default=10, help="Benchmark warmup runs")
     parser.add_argument("--repeat", type=int, default=50, help="Benchmark timed runs")
     parser.add_argument(
+        "--atol",
+        type=float,
+        default=None,
+        help="Correctness absolute tolerance (default: dtype-based)",
+    )
+    parser.add_argument(
+        "--rtol",
+        type=float,
+        default=None,
+        help="Correctness relative tolerance (default: dtype-based)",
+    )
+    parser.add_argument(
         "--out",
         type=Path,
         default=DEFAULT_RUNS_ROOT,
         help="Root directory for `<task>_<timestamp>/` run archives (default: runs/)",
     )
     parser.add_argument(
+        "--run-dir",
+        type=Path,
+        default=None,
+        help="Exact archive directory for this run (overrides --out timestamp subdir)",
+    )
+    parser.add_argument(
         "--no-save",
         action="store_true",
-        help="Disable writing artifacts (trace.json, kernels, NCU CSVs) to disk",
+        help="Disable writing artifacts (run.log, trace.json, kernels, NCU CSVs)",
     )
     return parser.parse_args(argv)
 
@@ -180,41 +293,55 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"Initial kernel file not found: {ns.init_kernel}", file=sys.stderr)
         return 1
 
-    llm = LlmClient(LlmConfig.from_env())
-    gpu = probe_gpu_profile()
-    _print_status(f"GPU: {gpu.name} ({gpu.sm_arch}) | Model: {llm.config.model}")
+    if ns.no_save:
+        run_dir: Path | None = None
+    elif ns.run_dir is not None:
+        run_dir = ns.run_dir.resolve()
+    else:
+        run_dir = make_run_dir(ns.task.stem, ns.out)
 
-    cfg = AgentConfig(
-        synthesis=SynthesisConfig(
-            max_repair_rounds=ns.max_repairs,
-            eval_warmup=ns.warmup,
-            eval_repeat=ns.repeat,
-        ),
-        optimization=OptimizationConfig(
-            max_rounds=ns.max_rounds,
-            patience=ns.patience,
-            min_improvement_pct=ns.min_improvement_pct,
-            eval_warmup=ns.warmup,
-            eval_repeat=ns.repeat,
-        ),
-        baseline_warmup=ns.warmup,
-        baseline_repeat=ns.repeat,
-    )
-    run_dir = None if ns.no_save else make_run_dir(ns.task.stem, ns.out)
+    with _capture_run_log(run_dir):
+        llm = LlmClient(LlmConfig.from_env())
+        gpu = probe_gpu_profile()
+        _print_status(
+            f"Task: {ns.task.name} | GPU: {gpu.name} ({gpu.sm_arch}) "
+            f"| Model: {llm.config.model}"
+        )
 
-    result = run_agent(
-        task_path=ns.task,
-        llm=llm,
-        gpu_profile=gpu,
-        config=cfg,
-        init_kernel_path=ns.init_kernel,
-        output_dir=run_dir,
-        on_status=_print_status,
-        on_synth_attempt=_print_synth_attempt,
-        on_opt_round=_print_opt_round,
-    )
-    render_summary(result)
-    return 0 if result.ok else 1
+        cfg = AgentConfig(
+            synthesis=SynthesisConfig(
+                max_repair_rounds=ns.max_repairs,
+                eval_warmup=ns.warmup,
+                eval_repeat=ns.repeat,
+                atol=ns.atol,
+                rtol=ns.rtol,
+            ),
+            optimization=OptimizationConfig(
+                max_rounds=ns.max_rounds,
+                patience=ns.patience,
+                min_improvement_pct=ns.min_improvement_pct,
+                eval_warmup=ns.warmup,
+                eval_repeat=ns.repeat,
+                atol=ns.atol,
+                rtol=ns.rtol,
+            ),
+            baseline_warmup=ns.warmup,
+            baseline_repeat=ns.repeat,
+        )
+
+        result = run_agent(
+            task_path=ns.task,
+            llm=llm,
+            gpu_profile=gpu,
+            config=cfg,
+            init_kernel_path=ns.init_kernel,
+            output_dir=run_dir,
+            on_status=_print_status,
+            on_synth_attempt=_print_synth_attempt,
+            on_opt_round=_print_opt_round,
+        )
+        render_summary(result)
+        return 0 if result.ok else 1
 
 
 if __name__ == "__main__":

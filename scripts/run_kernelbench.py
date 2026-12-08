@@ -37,14 +37,6 @@ from rich.console import Console
 from rich.table import Table
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
-
-from nano_kernel_agent.agent import AgentConfig, run_agent  # noqa: E402
-from nano_kernel_agent.gpu_specs import probe_gpu_profile  # noqa: E402
-from nano_kernel_agent.llm import LlmClient, LlmConfig  # noqa: E402
-from nano_kernel_agent.optimizer import OptimizationConfig, OptRoundRecord  # noqa: E402
-from nano_kernel_agent.synthesizer import AttemptRecord, SynthesisConfig  # noqa: E402
 
 DEFAULT_BENCHMARK_DIR = Path("benchmark") / "KernelBench"
 DEFAULT_OUT_DIR = Path("runs") / "kernelbench"
@@ -356,85 +348,6 @@ def _print_aggregate_table(aggregate: dict[str, object], out_dir: Path) -> None:
     console.print(f"Summary saved: {out_dir / 'summary.csv'}")
 
 
-def _run_single_worker(ns: argparse.Namespace) -> int:
-    """Subprocess entrypoint: run `run_agent` on one task into a fixed output dir."""
-    task_file = Path(ns.worker_task).resolve()
-    task_out = Path(ns.worker_out).resolve()
-
-    def log(msg: str) -> None:
-        print(f"[{_ts()}] {msg}", flush=True)
-
-    def on_synth(rec: AttemptRecord) -> None:
-        res = rec.eval_result
-        kind = "synthesis" if rec.attempt == 0 else f"repair {rec.attempt}"
-        if res.passed:
-            ms_s = f"{res.median_ms:.3f} ms" if res.median_ms is not None else "n/a"
-            log(f"[phase 1 | {kind}] PASSED | median={ms_s}")
-        else:
-            lines = [ln.strip() for ln in res.error.splitlines() if ln.strip()]
-            tail = lines[-1][:180] if lines else "unknown error"
-            log(f"[phase 1 | {kind}] FAILED [{res.stage}]: {tail}")
-
-    def on_opt(rec: OptRoundRecord) -> None:
-        hyp = f" | {rec.hypothesis}" if rec.hypothesis else ""
-        if rec.accepted and rec.after_ms is not None:
-            gain = (rec.before_ms - rec.after_ms) / rec.before_ms * 100.0
-            log(
-                f"[round {rec.round_idx}] ACCEPTED "
-                f"{rec.before_ms:.3f} -> {rec.after_ms:.3f} ms (+{gain:.1f}%){hyp}"
-            )
-        elif rec.eval_result.passed and rec.after_ms is not None:
-            log(
-                f"[round {rec.round_idx}] REJECTED "
-                f"{rec.before_ms:.3f} -> {rec.after_ms:.3f} ms{hyp}"
-            )
-        else:
-            lines = [
-                ln.strip() for ln in rec.eval_result.error.splitlines() if ln.strip()
-            ]
-            tail = lines[-1][:180] if lines else "unknown error"
-            log(f"[round {rec.round_idx}] FAILED [{rec.eval_result.stage}] {tail}{hyp}")
-
-    llm = LlmClient(LlmConfig.from_env())
-    gpu = probe_gpu_profile()
-    log(
-        f"Task={task_file.name} | GPU={gpu.name} ({gpu.sm_arch}) "
-        f"| Model={llm.config.model}"
-    )
-
-    cfg = AgentConfig(
-        synthesis=SynthesisConfig(
-            max_repair_rounds=ns.max_repairs,
-            eval_warmup=ns.warmup,
-            eval_repeat=ns.repeat,
-            atol=ns.atol,
-            rtol=ns.rtol,
-        ),
-        optimization=OptimizationConfig(
-            max_rounds=ns.max_rounds,
-            patience=ns.patience,
-            min_improvement_pct=ns.min_improvement_pct,
-            eval_warmup=ns.warmup,
-            eval_repeat=ns.repeat,
-            atol=ns.atol,
-            rtol=ns.rtol,
-        ),
-        baseline_warmup=ns.warmup,
-        baseline_repeat=ns.repeat,
-    )
-    res = run_agent(
-        task_path=task_file,
-        llm=llm,
-        gpu_profile=gpu,
-        config=cfg,
-        output_dir=task_out,
-        on_status=log,
-        on_synth_attempt=on_synth,
-        on_opt_round=on_opt,
-    )
-    return 0 if res.ok else 1
-
-
 def _run_task_subprocess(
     task: TaskSpec,
     *,
@@ -442,12 +355,12 @@ def _run_task_subprocess(
     gpu_id: str,
     ns: argparse.Namespace,
 ) -> dict[str, object] | None:
-    """Execute one task in a subprocess pinned to `gpu_id`; None if interrupted."""
+    """Execute one task via `nano_kernel_agent` CLI on `gpu_id`; None if stopped."""
     task_dir.mkdir(parents=True, exist_ok=True)
     log_path = task_dir / "run.log"
     trace_path = task_dir / "trace.json"
-    if trace_path.exists():
-        trace_path.unlink()
+    trace_path.unlink(missing_ok=True)
+    log_path.unlink(missing_ok=True)
 
     env = os.environ.copy()
     env["CUDA_VISIBLE_DEVICES"] = gpu_id
@@ -455,10 +368,11 @@ def _run_task_subprocess(
 
     cmd = [
         sys.executable,
-        str(Path(__file__).resolve()),
-        "--worker-task",
+        "-m",
+        "nano_kernel_agent",
+        "--task",
         str(task.path),
-        "--worker-out",
+        "--run-dir",
         str(task_dir),
         "--max-repairs",
         str(ns.max_repairs),
@@ -479,46 +393,53 @@ def _run_task_subprocess(
     ]
 
     t0 = time.monotonic()
-    with log_path.open("w", encoding="utf-8") as log_file:
+    with _ACTIVE_LOCK:
+        if _STOP.is_set():
+            return None
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(REPO_ROOT),
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
+        _ACTIVE_PROCS.add(proc)
+    stderr_bytes = b""
+    try:
+        _, stderr_bytes = proc.communicate(timeout=ns.task_timeout_s)
+    except subprocess.TimeoutExpired:
+        _kill_tree(proc.pid)
+        proc.communicate()
+        wall_s = time.monotonic() - t0
+        return _row_from_trace(
+            task,
+            trace_path,
+            wall_s=wall_s,
+            fallback_status="timeout",
+            fallback_error=f"Task timed out after {ns.task_timeout_s:.0f}s",
+        )
+    finally:
         with _ACTIVE_LOCK:
-            if _STOP.is_set():
-                return None
-            proc = subprocess.Popen(
-                cmd,
-                cwd=str(REPO_ROOT),
-                env=env,
-                stdout=log_file,
-                stderr=subprocess.STDOUT,
-                start_new_session=True,
-            )
-            _ACTIVE_PROCS.add(proc)
-        try:
-            proc.wait(timeout=ns.task_timeout_s)
-        except subprocess.TimeoutExpired:
-            _kill_tree(proc.pid)
-            proc.wait()
-            wall_s = time.monotonic() - t0
-            return _row_from_trace(
-                task,
-                trace_path,
-                wall_s=wall_s,
-                fallback_status="timeout",
-                fallback_error=f"Task timed out after {ns.task_timeout_s:.0f}s",
-            )
-        finally:
-            with _ACTIVE_LOCK:
-                _ACTIVE_PROCS.discard(proc)
+            _ACTIVE_PROCS.discard(proc)
 
     if _STOP.is_set() and proc.returncode < 0:
         trace_path.unlink(missing_ok=True)
         return None
 
     wall_s = time.monotonic() - t0
-    fallback_err = (
-        "missing trace.json (see run.log)"
-        if proc.returncode == 0
-        else f"exit rc={proc.returncode} (see run.log)"
-    )
+    if proc.returncode == 0:
+        fallback_err = "missing trace.json (see run.log)"
+    elif log_path.is_file():
+        fallback_err = f"exit rc={proc.returncode} (see run.log)"
+    else:
+        stderr_lines = [
+            ln.strip()
+            for ln in stderr_bytes.decode("utf-8", errors="replace").splitlines()
+            if ln.strip()
+        ]
+        tail = f": {stderr_lines[-1][:160]}" if stderr_lines else ""
+        fallback_err = f"exit rc={proc.returncode}{tail}"
     return _row_from_trace(task, trace_path, wall_s=wall_s, fallback_error=fallback_err)
 
 
@@ -627,11 +548,6 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Correctness relative tolerance (default: 1e-2, as in KernelBench)",
     )
 
-    # Internal single-task worker flags (used by parent dispatcher)
-    parser.add_argument(
-        "--worker-task", type=Path, default=None, help=argparse.SUPPRESS
-    )
-    parser.add_argument("--worker-out", type=Path, default=None, help=argparse.SUPPRESS)
     return parser.parse_args(argv)
 
 
@@ -639,9 +555,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     """Run batch KernelBench evaluation across selected GPUs."""
     _configure_utf8_stdio()
     ns = _parse_args(argv)
-
-    if ns.worker_task is not None and ns.worker_out is not None:
-        return _run_single_worker(ns)
 
     id_filter = parse_id_filter(ns.ids)
     tasks = discover_tasks(

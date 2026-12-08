@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import cast
@@ -295,7 +296,9 @@ def test_run_agent_init_kernel_max_rounds_zero_and_phase1_failure(
 
 
 def test_cli_main_auto_saves_respects_no_save_and_renders_summary(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     task_file = tmp_path / "add_rmsnorm.py"
     task_file.write_text("pass\n", encoding="utf-8")
@@ -310,27 +313,64 @@ def test_cli_main_auto_saves_respects_no_save_and_renders_summary(
         lambda **_kw: BaselineResult(eager_ms=16.0, compile_ms=None),
     )
     ev = EvaluationResult(passed=True, stage="passed", median_ms=2.5)
-    monkeypatch.setattr(
-        agent,
-        "synthesize_kernel",
-        lambda **_kw: SynthesisResult(
+    seen_synth_cfg: list[SynthesisConfig] = []
+    seen_opt_cfg: list[OptimizationConfig] = []
+
+    def fake_synth(**kw: object) -> SynthesisResult:
+        seen_synth_cfg.append(cast(SynthesisConfig, kw["config"]))
+        return SynthesisResult(
             passed=True,
             code=INIT_CODE,
             eval_result=ev,
             attempts=(AttemptRecord(0, INIT_CODE, ev),),
-        ),
-    )
-    monkeypatch.setattr(
-        agent, "optimize_kernel", lambda **_kw: _fake_opt_result(best_ms=2.0)
-    )
+        )
 
-    # Default (with --out redirected to tmp_path): auto-saves archive
+    def fake_opt(**kw: object) -> OptimizationResult:
+        seen_opt_cfg.append(cast(OptimizationConfig, kw["config"]))
+        return _fake_opt_result(best_ms=2.0)
+
+    monkeypatch.setattr(agent, "synthesize_kernel", fake_synth)
+    monkeypatch.setattr(agent, "optimize_kernel", fake_opt)
+
+    # Default (with --out redirected to tmp_path): auto-saves archive + run.log
     rc = cli.main(["--task", str(task_file), "--out", str(out_root)])
     assert rc == 0
     dirs = list(out_root.glob("add_rmsnorm_*"))
     assert len(dirs) == 1
     assert (dirs[0] / "best_kernel.py").is_file()
     assert (dirs[0] / "trace.json").is_file()
+    log_path = dirs[0] / "run.log"
+    assert log_path.is_file()
+    log_text = log_path.read_text(encoding="utf-8")
+    assert "Task: add_rmsnorm.py" in log_text
+    assert "[baseline] Eager=16.000 ms" in log_text
+    assert "PyTorch Eager" in log_text
+    assert "8.00x" in log_text
+    assert "\x1b[" not in log_text
+    assert "Task: add_rmsnorm.py" in capsys.readouterr().out
+
+    # --run-dir writes directly into exact directory and forwards --atol/--rtol
+    exact_dir = tmp_path / "exact_task_dir"
+    rc_dir = cli.main(
+        [
+            "--task",
+            str(task_file),
+            "--run-dir",
+            str(exact_dir),
+            "--atol",
+            "0.01",
+            "--rtol",
+            "0.02",
+        ]
+    )
+    assert rc_dir == 0
+    assert (exact_dir / "best_kernel.py").is_file()
+    assert (exact_dir / "trace.json").is_file()
+    assert (exact_dir / "run.log").is_file()
+    assert seen_synth_cfg[-1].atol == pytest.approx(0.01)
+    assert seen_synth_cfg[-1].rtol == pytest.approx(0.02)
+    assert seen_opt_cfg[-1].atol == pytest.approx(0.01)
+    assert seen_opt_cfg[-1].rtol == pytest.approx(0.02)
 
     # --no-save writes nothing
     nosave_root = tmp_path / "nosave_root"
@@ -375,3 +415,28 @@ def test_cli_validates_paths_before_llm_or_gpu_init(
         )
         == 1
     )
+
+
+def test_cli_run_log_records_unhandled_traceback_and_restores_stdio(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    task_file = tmp_path / "task.py"
+    task_file.write_text("pass\n", encoding="utf-8")
+    run_dir = tmp_path / "crash_run"
+
+    monkeypatch.setattr(cli.LlmConfig, "from_env", lambda: object())
+    monkeypatch.setattr(cli, "LlmClient", lambda _cfg: FakeLlm())
+    monkeypatch.setattr(cli, "probe_gpu_profile", _fake_gpu)
+
+    def explode(**_kw: object) -> object:
+        raise RuntimeError("boom in pipeline")
+
+    monkeypatch.setattr(cli, "run_agent", explode)
+    orig_out, orig_err = sys.stdout, sys.stderr
+    with pytest.raises(RuntimeError, match="boom in pipeline"):
+        cli.main(["--task", str(task_file), "--run-dir", str(run_dir)])
+    assert sys.stdout is orig_out
+    assert sys.stderr is orig_err
+    log_text = (run_dir / "run.log").read_text(encoding="utf-8")
+    assert "Task: task.py" in log_text
+    assert "RuntimeError: boom in pipeline" in log_text
