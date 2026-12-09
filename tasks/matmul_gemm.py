@@ -28,13 +28,3 @@ def get_inputs() -> list[torch.Tensor]:
 
 def get_init_inputs() -> list[object]:
     return []
-
-
-if __name__ == "__main__":
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    torch.manual_seed(0)
-    model = Model(*get_init_inputs()).to(device).eval()
-    inputs = [t.to(device) for t in get_inputs()]
-    with torch.no_grad():
-        out = model(*inputs)
-    print(f"matmul_gemm output: {tuple(out.shape)} {out.dtype} on {device}")

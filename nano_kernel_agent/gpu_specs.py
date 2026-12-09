@@ -250,7 +250,3 @@ def probe_gpu_profile(device: int = 0) -> GpuProfile:
         shared_mem_per_sm_bytes=props.shared_memory_per_multiprocessor,
         regs_per_sm=props.regs_per_multiprocessor,
     )
-
-
-if __name__ == "__main__":
-    print(probe_gpu_profile().to_prompt())

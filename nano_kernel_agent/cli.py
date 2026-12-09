@@ -6,7 +6,6 @@ import argparse
 import contextlib
 import re
 import sys
-import threading
 import traceback
 from collections.abc import Iterable, Iterator, Sequence
 from datetime import datetime
@@ -16,19 +15,14 @@ from typing import TextIO
 from rich.console import Console
 from rich.table import Table
 
-from nano_kernel_agent.agent import (
-    DEFAULT_RUNS_ROOT,
-    AgentConfig,
-    AgentResult,
-    make_run_dir,
-    run_agent,
-)
+from nano_kernel_agent.agent import AgentConfig, AgentResult, run_agent
 from nano_kernel_agent.evaluation import EvalConfig
 from nano_kernel_agent.gpu_specs import probe_gpu_profile
 from nano_kernel_agent.llm import LlmClient, LlmConfig
 from nano_kernel_agent.optimizer import OptimizationConfig, OptRoundRecord
 from nano_kernel_agent.synthesizer import AttemptRecord, SynthesisConfig
 
+DEFAULT_RUNS_ROOT = Path("runs")
 _ANSI_ESCAPE_RE = re.compile(
     r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))"
 )
@@ -37,23 +31,15 @@ _ANSI_ESCAPE_RE = re.compile(
 class _TeeStream:
     """Mirror writes to the original stream and a UTF-8 log file without ANSI codes."""
 
-    def __init__(
-        self,
-        console: TextIO,
-        log_file: TextIO,
-        lock: threading.Lock,
-    ) -> None:
+    def __init__(self, console: TextIO, log_file: TextIO) -> None:
         self._console = console
         self._log = log_file
-        self._lock = lock
 
     def write(self, data: str) -> int:
         n = self._console.write(data)
         if data:
-            clean = _ANSI_ESCAPE_RE.sub("", data)
-            with self._lock:
-                self._log.write(clean)
-                self._log.flush()
+            self._log.write(_ANSI_ESCAPE_RE.sub("", data))
+            self._log.flush()
         return n
 
     def writelines(self, lines: Iterable[str]) -> None:
@@ -62,35 +48,10 @@ class _TeeStream:
 
     def flush(self) -> None:
         self._console.flush()
-        with self._lock:
-            self._log.flush()
+        self._log.flush()
 
-    def isatty(self) -> bool:
-        return self._console.isatty()
-
-    def fileno(self) -> int:
-        return self._console.fileno()
-
-    def writable(self) -> bool:
-        return True
-
-    def readable(self) -> bool:
-        return False
-
-    def seekable(self) -> bool:
-        return False
-
-    @property
-    def encoding(self) -> str:
-        return getattr(self._console, "encoding", None) or "utf-8"
-
-    @property
-    def errors(self) -> str | None:
-        return getattr(self._console, "errors", None)
-
-    @property
-    def closed(self) -> bool:
-        return self._console.closed
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._console, name)
 
 
 @contextlib.contextmanager
@@ -101,71 +62,63 @@ def _capture_run_log(run_dir: Path | None) -> Iterator[None]:
         return
 
     run_dir.mkdir(parents=True, exist_ok=True)
-    log_path = run_dir / "run.log"
-    lock = threading.Lock()
-    with log_path.open("w", encoding="utf-8") as log_file:
-        tee_out = _TeeStream(sys.stdout, log_file, lock)
-        tee_err = _TeeStream(sys.stderr, log_file, lock)
-        with (
-            contextlib.redirect_stdout(tee_out),  # type: ignore[type-var]
-            contextlib.redirect_stderr(tee_err),  # type: ignore[type-var]
-        ):
-            try:
-                yield
-            except BaseException as exc:
-                if not isinstance(exc, SystemExit):
-                    with lock:
-                        log_file.write(traceback.format_exc())
-                        log_file.flush()
-                raise
+    with (
+        (run_dir / "run.log").open("w", encoding="utf-8") as log_file,
+        contextlib.redirect_stdout(_TeeStream(sys.stdout, log_file)),  # type: ignore[type-var]
+        contextlib.redirect_stderr(_TeeStream(sys.stderr, log_file)),  # type: ignore[type-var]
+    ):
+        try:
+            yield
+        except BaseException as exc:
+            if not isinstance(exc, SystemExit):
+                log_file.write(traceback.format_exc())
+                log_file.flush()
+            raise
 
 
-def configure_utf8_stdio() -> None:
-    """Configure stdout/stderr to UTF-8 so Unicode output works on ASCII locales."""
+def _configure_utf8_stdio() -> None:
     for stream in (sys.stdout, sys.stderr):
         reconfigure = getattr(stream, "reconfigure", None)
         if callable(reconfigure):
             reconfigure(encoding="utf-8", errors="replace")
 
 
-def format_attempt(rec: AttemptRecord) -> str:
-    """Format one synthesis/repair attempt into a concise one-line status string."""
+def _make_run_dir(task_name: str, root: Path = DEFAULT_RUNS_ROOT) -> Path:
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    return (root / f"{task_name}_{ts}").resolve()
+
+
+def _print_status(msg: str) -> None:
+    print(f"[{datetime.now().strftime('%H:%M:%S')}] {msg}", flush=True)
+
+
+def _print_attempt(rec: AttemptRecord) -> None:
     res = rec.eval_result
     kind = "synthesis" if rec.attempt == 0 else f"repair {rec.attempt}"
     if res.passed:
         ms_s = f"{res.median_ms:.3f} ms" if res.median_ms is not None else "n/a"
-        return f"[{kind}] PASSED | median={ms_s}"
-    return f"[{kind}] FAILED {res.summary()}"
+        _print_status(f"[phase 1] [{kind}] PASSED | median={ms_s}")
+    else:
+        _print_status(f"[phase 1] [{kind}] FAILED {res.summary()}")
 
 
-def format_round(rec: OptRoundRecord) -> str:
-    """Format one optimization round into a concise one-line status string."""
+def _print_round(rec: OptRoundRecord) -> None:
     hyp = f" | {rec.hypothesis}" if rec.hypothesis else ""
     if rec.accepted and rec.after_ms is not None:
         gain = (rec.before_ms - rec.after_ms) / rec.before_ms * 100.0
-        return (
+        _print_status(
             f"[round {rec.round_idx}] ACCEPTED "
             f"{rec.before_ms:.3f} -> {rec.after_ms:.3f} ms (+{gain:.1f}%){hyp}"
         )
-    if rec.eval_result.passed and rec.after_ms is not None:
-        return (
+    elif rec.eval_result.passed and rec.after_ms is not None:
+        _print_status(
             f"[round {rec.round_idx}] REJECTED "
             f"{rec.before_ms:.3f} -> {rec.after_ms:.3f} ms{hyp}"
         )
-    return f"[round {rec.round_idx}] FAILED {rec.eval_result.summary()}{hyp}"
-
-
-def _print_status(msg: str) -> None:
-    ts = datetime.now().strftime("%H:%M:%S")
-    print(f"[{ts}] {msg}", flush=True)
-
-
-def _print_synth_attempt(rec: AttemptRecord) -> None:
-    _print_status(f"[phase 1] {format_attempt(rec)}")
-
-
-def _print_opt_round(rec: OptRoundRecord) -> None:
-    _print_status(format_round(rec))
+    else:
+        _print_status(
+            f"[round {rec.round_idx}] FAILED {rec.eval_result.summary()}{hyp}"
+        )
 
 
 def _fmt_speedup(ref_ms: float | None, target_ms: float | None) -> str:
@@ -186,41 +139,25 @@ def render_summary(result: AgentResult, console: Console | None = None) -> None:
     table.add_column("vs Eager", justify="right")
     table.add_column("vs torch.compile", justify="right")
 
-    if eager_ms is not None:
+    def add_row(label: str, ms: float | None, style: str | None = None) -> None:
         table.add_row(
-            "PyTorch Eager",
-            f"{eager_ms:.3f}",
-            "1.00x",
-            _fmt_speedup(compile_ms, eager_ms),
+            label,
+            f"{ms:.3f}" if ms is not None else "n/a",
+            _fmt_speedup(eager_ms, ms),
+            _fmt_speedup(compile_ms, ms),
+            style=style,
         )
-    table.add_row(
-        "torch.compile",
-        f"{compile_ms:.3f}" if compile_ms is not None else "n/a",
-        _fmt_speedup(eager_ms, compile_ms),
-        "1.00x" if compile_ms is not None else "n/a",
-    )
 
-    init_ms = result.initial_triton_ms
-    if init_ms is not None:
-        init_label = (
+    if eager_ms is not None:
+        add_row("PyTorch Eager", eager_ms)
+    add_row("torch.compile", compile_ms)
+    if result.initial_triton_ms is not None:
+        label = (
             "Triton (Phase 1)" if result.synthesis is not None else "Triton (Initial)"
         )
-        table.add_row(
-            init_label,
-            f"{init_ms:.3f}",
-            _fmt_speedup(eager_ms, init_ms),
-            _fmt_speedup(compile_ms, init_ms),
-        )
-
+        add_row(label, result.initial_triton_ms)
     if result.optimization is not None and result.optimization.ok:
-        opt_ms = result.optimization.best_ms
-        table.add_row(
-            "Triton (Phase 2 Best)",
-            f"{opt_ms:.3f}" if opt_ms is not None else "n/a",
-            _fmt_speedup(eager_ms, opt_ms),
-            _fmt_speedup(compile_ms, opt_ms),
-            style="green",
-        )
+        add_row("Triton (Phase 2 Best)", result.optimization.best_ms, style="green")
 
     out.print()
     out.print(table)
@@ -238,80 +175,71 @@ def render_summary(result: AgentResult, console: Console | None = None) -> None:
 
 
 def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    synth_cfg, opt_cfg, eval_cfg = SynthesisConfig(), OptimizationConfig(), EvalConfig()
     parser = argparse.ArgumentParser(
         prog="nano-kernel-agent",
         description="End-to-end pure-Triton kernel synthesis and NCU optimization.",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
-    parser.add_argument(
-        "--task", type=Path, required=True, help="Path to KernelBench task file"
-    )
-    parser.add_argument(
+    add = parser.add_argument
+    add("--task", type=Path, required=True, help="Path to KernelBench task file")
+    add(
         "--init-kernel",
         type=Path,
         default=None,
-        help="Optional existing Triton ModelNew file (skips Phase 1 synthesis)",
+        help="Existing ModelNew (skip Phase 1)",
     )
-    parser.add_argument(
+    add(
         "--max-repairs",
         type=int,
-        default=5,
-        help="Phase 1 maximum repair rounds (default: 5)",
+        default=synth_cfg.max_repair_rounds,
+        help="Phase 1 max repairs",
     )
-    parser.add_argument(
+    add(
         "--max-rounds",
         type=int,
-        default=5,
-        help="Phase 2 maximum optimization rounds; 0 skips Phase 2 (default: 5)",
+        default=opt_cfg.max_rounds,
+        help="Phase 2 max rounds (0 skips)",
     )
-    parser.add_argument(
-        "--patience",
-        type=int,
-        default=3,
-        help="Phase 2 patience rounds without improvement (default: 3)",
+    add(
+        "--patience", type=int, default=opt_cfg.patience, help="Phase 2 patience rounds"
     )
-    parser.add_argument(
+    add(
         "--min-improvement-pct",
         type=float,
-        default=1.0,
-        help="Minimum speedup percentage to accept a Phase 2 candidate (default: 1.0)",
+        default=opt_cfg.min_improvement_pct,
+        help="Minimum speedup pct to accept a Phase 2 candidate",
     )
-    parser.add_argument("--warmup", type=int, default=10, help="Benchmark warmup runs")
-    parser.add_argument("--repeat", type=int, default=50, help="Benchmark timed runs")
-    parser.add_argument(
+    add("--warmup", type=int, default=eval_cfg.warmup, help="Benchmark warmup runs")
+    add("--repeat", type=int, default=eval_cfg.repeat, help="Benchmark timed runs")
+    add(
         "--atol",
         type=float,
-        default=None,
-        help="Correctness absolute tolerance (default: dtype-based)",
+        default=eval_cfg.atol,
+        help="Absolute tolerance (dtype default)",
     )
-    parser.add_argument(
+    add(
         "--rtol",
         type=float,
-        default=None,
-        help="Correctness relative tolerance (default: dtype-based)",
+        default=eval_cfg.rtol,
+        help="Relative tolerance (dtype default)",
     )
-    parser.add_argument(
+    add(
         "--out",
         type=Path,
         default=DEFAULT_RUNS_ROOT,
-        help="Root directory for `<task>_<timestamp>/` run archives (default: runs/)",
+        help="Root dir for timestamped run archives",
     )
-    parser.add_argument(
-        "--run-dir",
-        type=Path,
-        default=None,
-        help="Exact archive directory for this run (overrides --out timestamp subdir)",
+    add(
+        "--run-dir", type=Path, default=None, help="Exact archive dir (overrides --out)"
     )
-    parser.add_argument(
-        "--no-save",
-        action="store_true",
-        help="Disable writing artifacts (run.log, trace.json, kernels, NCU CSVs)",
-    )
+    add("--no-save", action="store_true", help="Disable writing run artifacts")
     return parser.parse_args(argv)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entrypoint returning process exit code."""
-    configure_utf8_stdio()
+    _configure_utf8_stdio()
     ns = _parse_args(argv)
     if not ns.task.is_file():
         print(f"Task file not found: {ns.task}", file=sys.stderr)
@@ -325,7 +253,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     elif ns.run_dir is not None:
         run_dir = ns.run_dir.resolve()
     else:
-        run_dir = make_run_dir(ns.task.stem, ns.out)
+        run_dir = _make_run_dir(ns.task.stem, ns.out)
 
     with _capture_run_log(run_dir):
         llm = LlmClient(LlmConfig.from_env())
@@ -358,12 +286,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             init_kernel_path=ns.init_kernel,
             output_dir=run_dir,
             on_status=_print_status,
-            on_synth_attempt=_print_synth_attempt,
-            on_opt_round=_print_opt_round,
+            on_synth_attempt=_print_attempt,
+            on_opt_round=_print_round,
         )
         render_summary(result)
         return 0 if result.ok else 1
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

@@ -6,8 +6,7 @@ import json
 import os
 import tempfile
 from collections.abc import Callable
-from dataclasses import dataclass
-from datetime import datetime
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from nano_kernel_agent.evaluation import (
@@ -31,8 +30,6 @@ from nano_kernel_agent.synthesizer import (
     synthesize_kernel,
 )
 
-DEFAULT_RUNS_ROOT = Path("runs")
-
 
 @dataclass(frozen=True, slots=True)
 class AgentConfig:
@@ -42,6 +39,24 @@ class AgentConfig:
     optimization: OptimizationConfig = OptimizationConfig()
     eval: EvalConfig = EvalConfig()
     baseline_timeout_s: float = 180.0
+
+
+def _round_to_trace(rec: OptRoundRecord) -> dict[str, object]:
+    kp = rec.profile_result.profile if rec.profile_result else None
+    return {
+        "round_idx": rec.round_idx,
+        "hypothesis": rec.hypothesis,
+        "before_ms": rec.before_ms,
+        "after_ms": rec.after_ms,
+        "accepted": rec.accepted,
+        "eval_stage": rec.eval_result.stage,
+        "eval_error": rec.eval_result.error,
+        "kernel_count": kp.kernel_count if kp else None,
+        "bottleneck": kp.bottleneck if kp else None,
+        "efficiency_pct": kp.efficiency_pct if kp else None,
+        "diagnosis_summary": rec.diagnosis.summary if rec.diagnosis else "",
+        "avoid_patterns": (list(rec.reflexion.avoid_patterns) if rec.reflexion else []),
+    }
 
 
 @dataclass(frozen=True, slots=True)
@@ -86,55 +101,28 @@ class AgentResult:
 
     def to_trace_dict(self) -> dict[str, object]:
         """Serialize run metadata, phase logs, and speedups for `trace.json`."""
-        synth_dict: dict[str, object] | None = None
-        if self.synthesis is not None:
-            synth_dict = {
+        synth_dict = (
+            {
                 "passed": self.synthesis.passed,
                 "attempts": [
-                    {
-                        "attempt": a.attempt,
-                        "passed": a.eval_result.passed,
-                        "stage": a.eval_result.stage,
-                        "median_ms": a.eval_result.median_ms,
-                        "max_abs_diff": a.eval_result.max_abs_diff,
-                        "max_rel_diff": a.eval_result.max_rel_diff,
-                        "error": a.eval_result.error,
-                    }
+                    {"attempt": a.attempt, **asdict(a.eval_result)}
                     for a in self.synthesis.attempts
                 ],
             }
-
-        opt_dict: dict[str, object] | None = None
-        if self.optimization is not None:
-            opt_rounds: list[dict[str, object]] = []
-            for r in self.optimization.rounds:
-                kp = r.profile_result.profile if r.profile_result else None
-                opt_rounds.append(
-                    {
-                        "round_idx": r.round_idx,
-                        "hypothesis": r.hypothesis,
-                        "before_ms": r.before_ms,
-                        "after_ms": r.after_ms,
-                        "accepted": r.accepted,
-                        "eval_stage": r.eval_result.stage,
-                        "eval_error": r.eval_result.error,
-                        "kernel_count": kp.kernel_count if kp else None,
-                        "bottleneck": kp.bottleneck if kp else None,
-                        "efficiency_pct": kp.efficiency_pct if kp else None,
-                        "diagnosis_summary": r.diagnosis.summary if r.diagnosis else "",
-                        "avoid_patterns": (
-                            list(r.reflexion.avoid_patterns) if r.reflexion else []
-                        ),
-                    }
-                )
-            opt_dict = {
+            if self.synthesis is not None
+            else None
+        )
+        opt_dict = (
+            {
                 "initial_ms": self.optimization.initial_ms,
                 "best_ms": self.optimization.best_ms,
                 "speedup": self.optimization.speedup,
                 "stop_reason": self.optimization.stop_reason,
-                "rounds": opt_rounds,
+                "rounds": [_round_to_trace(r) for r in self.optimization.rounds],
             }
-
+            if self.optimization is not None
+            else None
+        )
         return {
             "task_name": self.task_name,
             "task_path": str(self.task_path),
@@ -146,12 +134,7 @@ class AgentResult:
                 "memory_gb": round(self.gpu_profile.memory_gb, 2),
                 "l2_cache_mb": round(self.gpu_profile.l2_cache_mb, 2),
             },
-            "baseline": {
-                "eager_ms": self.baseline.eager_ms,
-                "compile_ms": self.baseline.compile_ms,
-                "error": self.baseline.error,
-                "compile_error": self.baseline.compile_error,
-            },
+            "baseline": asdict(self.baseline),
             "synthesis": synth_dict,
             "optimization": opt_dict,
             "summary": {
@@ -161,19 +144,9 @@ class AgentResult:
                 "best_ms": self.best_ms,
                 "speedup_vs_eager": self.speedup_vs_eager,
                 "speedup_vs_compile": self.speedup_vs_compile,
-                "llm_usage": {
-                    "prompt_tokens": self.llm_usage.prompt_tokens,
-                    "completion_tokens": self.llm_usage.completion_tokens,
-                    "total_tokens": self.llm_usage.total_tokens,
-                },
+                "llm_usage": asdict(self.llm_usage),
             },
         }
-
-
-def make_run_dir(task_name: str, root: Path = DEFAULT_RUNS_ROOT) -> Path:
-    """Build a timestamped experiment directory `<root>/<task>_<timestamp>`."""
-    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-    return (root / f"{task_name}_{ts}").resolve()
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
@@ -216,11 +189,7 @@ def _load_initial_kernel(
         return (initial_code, None)
 
     emit("[phase 1] evaluating provided initial kernel...")
-    ev = evaluate_kernel(
-        task_path=task_file,
-        kernel_code=initial_code,
-        config=cfg.eval,
-    )
+    ev = evaluate_kernel(task_path=task_file, kernel_code=initial_code, config=cfg.eval)
     return (initial_code, ev.median_ms if ev.passed else None)
 
 
@@ -275,7 +244,6 @@ def run_agent(
         *,
         completed: bool = False,
     ) -> AgentResult:
-        """Build the current result and persist it so killed runs keep progress."""
         result = AgentResult(
             task_name=task_file.stem,
             task_path=task_file,
@@ -308,10 +276,7 @@ def run_agent(
     synthesis: SynthesisResult | None = None
     if init_file is not None:
         initial_code, initial_ms = _load_initial_kernel(
-            task_file=task_file,
-            init_file=init_file,
-            cfg=cfg,
-            emit=emit,
+            task_file=task_file, init_file=init_file, cfg=cfg, emit=emit
         )
     else:
         emit("[phase 1] synthesizing initial Triton kernel...")
@@ -337,20 +302,24 @@ def run_agent(
 
     # Stage 2: Phase 2 NCU-guided Roofline optimization
     rounds: list[OptRoundRecord] = []
+    cur_best_code = initial_code
+    cur_best_ms = initial_ms
 
     def on_round(rec: OptRoundRecord) -> None:
+        nonlocal cur_best_code, cur_best_ms
         rounds.append(rec)
-        best = next((r for r in reversed(rounds) if r.accepted), None)
-        best_code = best.code if best else initial_code
-        best_ms = best.after_ms if best else rounds[0].before_ms
+        if rec.accepted and rec.after_ms is not None:
+            cur_best_code, cur_best_ms = rec.code, rec.after_ms
+        elif cur_best_ms is None:
+            cur_best_ms = rec.before_ms
         partial = OptimizationResult(
             initial_ms=rounds[0].before_ms,
-            best_ms=best_ms,
-            best_code=best_code,
+            best_ms=cur_best_ms,
+            best_code=cur_best_code,
             stop_reason="running",
             rounds=tuple(rounds),
         )
-        checkpoint(synthesis, partial, best_code, best_ms)
+        checkpoint(synthesis, partial, cur_best_code, cur_best_ms)
         if on_opt_round is not None:
             on_opt_round(rec)
 
@@ -373,13 +342,9 @@ def run_agent(
         on_status=on_status,
     )
     if optimization.ok:
-        return checkpoint(
-            synthesis,
-            optimization,
-            optimization.best_code,
-            optimization.best_ms,
-            completed=True,
-        )
-    if init_file is not None:
-        return checkpoint(synthesis, optimization, completed=True)
-    return checkpoint(synthesis, optimization, initial_code, initial_ms, completed=True)
+        final_code, final_ms = optimization.best_code, optimization.best_ms
+    elif initial_ms is not None:
+        final_code, final_ms = initial_code, initial_ms
+    else:
+        final_code, final_ms = "", None
+    return checkpoint(synthesis, optimization, final_code, final_ms, completed=True)

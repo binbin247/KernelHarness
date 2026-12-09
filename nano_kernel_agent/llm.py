@@ -113,10 +113,11 @@ class LlmConfig:
         load_dotenv(dotenv_path=env_path, override=False)
         key = os.getenv("OPENAI_API_KEY", "").strip()
         resolved_model = (model or os.getenv("OPENAI_MODEL", "")).strip()
+        base_url = os.getenv("OPENAI_BASE_URL", "").strip() or None
         return cls(
             model=resolved_model,
             api_key=key,
-            base_url=os.getenv("OPENAI_BASE_URL", "").strip() or None,
+            base_url=base_url,
             temperature=temperature,
             reasoning_effort=reasoning_effort,
         )
@@ -203,12 +204,3 @@ class LlmClient:
             messages.append({"role": "system", "content": system_prompt})
         messages.append({"role": "user", "content": user_prompt})
         return self.chat(messages)
-
-
-if __name__ == "__main__":
-    cfg = LlmConfig.from_env()
-    res = LlmClient(cfg).complete(
-        "Reply with exactly: OK",
-        system_prompt="You are a concise health-check responder.",
-    )
-    print(f"model={cfg.model} reply={res.text.strip()!r} usage={res.usage}")
