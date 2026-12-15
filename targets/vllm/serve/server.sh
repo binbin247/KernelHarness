@@ -4,7 +4,6 @@ umask 077
 
 root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
 gpu=${GPU:-7}
-[[ $gpu == 6 || $gpu == 7 ]] || { echo "GPU must be 6 or 7" >&2; exit 1; }
 
 export PATH="$root/.venv/bin:$PATH"
 export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES="$gpu"
