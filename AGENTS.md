@@ -1,30 +1,51 @@
 # Agent Instructions for KernelHarness
 
+## Core Invariants
+
+- Preserve numerical correctness before optimizing performance.
+- Never weaken AST validation, correctness checks, or numerical
+  tolerances to improve benchmark results.
+- Keep GPU execution isolated in subprocesses.
+- Preserve process-group cleanup on timeout.
+- Keep Triton and TorchInductor caches isolated across evaluations.
+- Flush L2 cache before each timed measurement.
+- Keep warmup and cache flushing outside timed regions.
+- Use CUDA Events and median latency for benchmarking.
+- Accept candidates only when they pass correctness checks and
+  exceed the configured performance improvement threshold.
+- Apply Roofline early stopping only to single-kernel profiles.
+- Keep device-specific knowledge centralized in gpu_specs.py.
+
+## Shared GPU Server
+
+On `L40s-GPU`, use only GPUs 6 and 7.
+
+- For single-GPU runs, set `CUDA_VISIBLE_DEVICES=7`.
+- For dual-GPU runs, set `CUDA_VISIBLE_DEVICES=6,7`.
+- In `scripts/run_kernelbench.py`, `--gpus` overrides `CUDA_VISIBLE_DEVICES`.
+  Use `--gpus 7` for one GPU or `--gpus 6,7` for two.
+
+## Architecture
+
+Core modules live under `KernelHarness/`.
+
+- `gpu_specs.py` detects GPU capabilities and provides architecture-specific guidance.
+- `llm.py` and `prompts/` handle model requests, prompt rendering, and response parsing.
+- `evaluation/` checks candidate code and numerical correctness, then benchmarks kernels.
+- `profiling/` collects Nsight Compute metrics and performs Roofline analysis.
+- `synthesizer.py` generates and repairs the initial Triton kernel from a PyTorch task.
+- `optimizer.py` uses profiling results to guide iterative kernel optimization.
+- `agent.py` orchestrates the pipeline, and `cli.py` exposes it via `python -m KernelHarness`.
+
 ## Design Principles
 
-This is your project and your codebase: keep it clean, transparent, and minimal. `KernelHarness` is a compact prototype distilling the core ideas of `meta-pytorch/KernelAgent` into a small, readable pure-Triton codebase (~6 core modules). When making any change, consider how maintainability and readability would be affected if many similar changes were made over time.
+This is your project and your codebase: keep it clean, transparent, and minimal. `KernelHarness` is a compact prototype distilling the core ideas of `meta-pytorch/KernelAgent` into a small, readable pure-Triton codebase. When making any change, consider how maintainability and readability would be affected if many similar changes were made over time.
 
 ### New Features and Functionality
 
 Avoid "bolting on" new functionality to the existing structure; think deeply about how it can be incorporated in the cleanest and least invasive way. For example, would it make sense to generalize something existing that is similar or analogous? Look for unification opportunities. Use abstractions sparingly, where they provide a significant benefit.
 
 Treat core parts and paths of the code much more carefully than others. Changes for uncommon or non-default functionality must introduce no, or extremely minimal, code in core files; encapsulate the corresponding logic separately.
-
-#### Core Files
-
-- `KernelHarness/gpu_specs.py`: Dynamic GPU property probing, lightweight static datasheet supplement table, and architecture Playbooks (`sm_89`/`sm_90`/`sm_80`/`sm_86`).
-- `KernelHarness/llm.py`: Minimal OpenAI-compatible chat completion client (`LlmConfig`, `LlmClient`, `LlmResponse`, `LlmUsage`).
-- `KernelHarness/prompts/prompt_manager.py`: Jinja2 prompt renderer and structured output parsers for `KernelHarness/prompts/templates/*.j2`.
-- `KernelHarness/profiling/metric_schema.py`: Single source of truth for NCU metric definitions (`MetricSpec`) and Roofline thresholds.
-- `KernelHarness/profiling/profiler.py`: NVTX-scoped Nsight Compute (NCU) raw-CSV profiler and SOL Roofline analyzer.
-- `KernelHarness/profiling/profiler_worker.py`: Standalone GPU subprocess worker invoked under NCU (warmup, L2 flush, NVTX range).
-- `KernelHarness/evaluation/ast_checker.py`: Static AST contract and anti-reward-hacking checker for Triton `ModelNew` candidates.
-- `KernelHarness/evaluation/evaluator.py`: Subprocess-isolated candidate evaluator and Eager/`torch.compile` baseline benchmarker.
-- `KernelHarness/evaluation/evaluator_worker.py`: Standalone GPU subprocess worker for multi-seed correctness checks, module loading (`load_module`), and L2-flushed CUDA timing (`flush_l2_cache`).
-- `KernelHarness/synthesizer.py`: Phase 1 single-stream PyTorch-to-Triton synthesis and iterative repair loop (`synthesize_kernel`, `SynthesisConfig`, `SynthesisResult`).
-- `KernelHarness/optimizer.py`: Phase 2 NCU-guided Roofline optimization loop with patience convergence, single-kernel Roofline safety fuse, micro-repair, and Reflexion (`optimize_kernel`, `OptimizationConfig`, `OptimizationResult`).
-- `KernelHarness/agent.py`: End-to-end pipeline orchestrator chaining Baseline, Phase 1 synthesis, Phase 2 optimization, and `trace.json` / `best_kernel.py` archiving (`run_agent`, `AgentConfig`, `AgentResult`).
-- `KernelHarness/cli.py`: Unified CLI entrypoint (`python -m KernelHarness`) with UTF-8 stdio handling, live `run.log` capture, default `runs/<task>_<timestamp>/` (or `--run-dir`) archiving, and Rich summary table.
 
 ### Bug Fixes
 
@@ -36,7 +57,7 @@ Once the root cause is properly understood, consider whether it is a specific ca
 
 For features, fixes, and optimizations alike, make changes as minimal and simple as possible. This applies both to the design and approach, which should be as elegant as possible, and to the actual lines of code and syntax. Choose syntax that minimizes the number of lines of code without hurting readability, taking the formatter rules and the 88-character line limit for Python into account. Minimal means the simplest resulting codebase, not the smallest diff: a small refactor that removes a special case beats a shorter patch that adds one.
 
-Do not hardcode GPU-specific specs (such as L40S GDDR6 bandwidth, L2 size, or SM count) inside agent logic or benchmarks; always read them dynamically from device properties and architecture profiles so the codebase stays portable from NVIDIA L40S (`sm_89`) to H800 (`sm_90`). Kernel evaluation and benchmarking must always run in isolated `spawn` subprocesses with dynamic L2 cache flushing (> 2.5x target L2 size), AST anti-reward-hacking checks, and multi-seed correctness verification.
+Do not hardcode GPU-specific specs (such as L40S GDDR6 bandwidth, L2 size, or SM count) inside agent logic or benchmarks; always read them dynamically from device properties and architecture profiles.
 
 For Python, annotate function parameters and return values using modern native syntax (e.g., `list[T]`, `X | None`), and avoid unnecessary `Any`.
 
