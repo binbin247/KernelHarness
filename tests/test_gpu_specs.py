@@ -1,6 +1,6 @@
 """Unit tests for dynamic GPU profile construction and static SKU matching."""
 
-from nano_kernel_agent.gpu_specs import (
+from KernelHarness.gpu_specs import (
     build_gpu_profile,
     get_arch_playbook,
     lookup_gpu_supplement,

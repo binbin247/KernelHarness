@@ -14,7 +14,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from nano_kernel_agent.evaluation.ast_checker import check_triton_code
+from KernelHarness.evaluation.ast_checker import check_triton_code
 
 
 @dataclass(frozen=True, slots=True)
@@ -119,7 +119,7 @@ def _run_worker(
     cmd = [
         sys.executable,
         "-m",
-        "nano_kernel_agent.evaluation.evaluator_worker",
+        "KernelHarness.evaluation.evaluator_worker",
         *worker_args,
         "--result-json",
         str(result_path),
@@ -165,7 +165,7 @@ def evaluate_kernel(
     if ast_err := check_triton_code(kernel_code):
         return EvaluationResult(passed=False, stage="ast", error=ast_err)
 
-    with tempfile.TemporaryDirectory(prefix="nano_eval_") as tmp:
+    with tempfile.TemporaryDirectory(prefix="KernelHarness_eval_") as tmp:
         tmp_dir = Path(tmp)
         cand_path = tmp_dir / "candidate.py"
         cand_path.write_text(kernel_code, encoding="utf-8")
@@ -223,7 +223,7 @@ def benchmark_baselines(
 
     cfg = config or EvalConfig()
     seed = cfg.seeds[0] if cfg.seeds else 0
-    with tempfile.TemporaryDirectory(prefix="nano_base_") as tmp:
+    with tempfile.TemporaryDirectory(prefix="KernelHarness_base_") as tmp:
         tmp_dir = Path(tmp)
         result_path = tmp_dir / "baseline.json"
         worker_args = [

@@ -1,6 +1,6 @@
 """Jinja2 prompt templates, rendering, and structured LLM output parsers."""
 
-from nano_kernel_agent.prompts.prompt_manager import (
+from KernelHarness.prompts.prompt_manager import (
     TEMPLATES_DIR,
     BottleneckDiagnosis,
     CodeExtractionError,

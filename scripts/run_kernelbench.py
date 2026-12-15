@@ -1,4 +1,4 @@
-"""Batch runner for evaluating nano-KernelAgent across KernelBench Level 1 & 2.
+"""Batch runner for evaluating KernelHarness across KernelBench Level 1 & 2.
 
 Usage examples:
     # Preview selected tasks and GPU assignment without running:
@@ -390,7 +390,7 @@ def _run_task_subprocess(
     gpu_id: str,
     ns: argparse.Namespace,
 ) -> dict[str, object] | None:
-    """Execute one task via `nano_kernel_agent` CLI on `gpu_id`; None if stopped."""
+    """Execute one task via `KernelHarness` CLI on `gpu_id`; None if stopped."""
     task_dir.mkdir(parents=True, exist_ok=True)
     log_path = task_dir / "run.log"
     trace_path = task_dir / "trace.json"
@@ -404,7 +404,7 @@ def _run_task_subprocess(
     cmd = [
         sys.executable,
         "-m",
-        "nano_kernel_agent",
+        "KernelHarness",
         "--task",
         str(task.path),
         "--run-dir",
@@ -512,7 +512,7 @@ def _format_task_progress(
 
 def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Run nano-KernelAgent across KernelBench Level 1 and/or Level 2."
+        description="Run KernelHarness across KernelBench Level 1 and/or Level 2."
     )
     parser.add_argument(
         "--level",

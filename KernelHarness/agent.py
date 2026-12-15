@@ -1,4 +1,4 @@
-"""End-to-end nano-KernelAgent orchestrator (Baseline -> Phase 1 -> Phase 2)."""
+"""End-to-end KernelHarness orchestrator (Baseline -> Phase 1 -> Phase 2)."""
 
 from __future__ import annotations
 
@@ -9,21 +9,21 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-from nano_kernel_agent.evaluation import (
+from KernelHarness.evaluation import (
     BaselineResult,
     EvalConfig,
     benchmark_baselines,
     evaluate_kernel,
 )
-from nano_kernel_agent.gpu_specs import GpuProfile, probe_gpu_profile
-from nano_kernel_agent.llm import LlmClient, LlmUsage
-from nano_kernel_agent.optimizer import (
+from KernelHarness.gpu_specs import GpuProfile, probe_gpu_profile
+from KernelHarness.llm import LlmClient, LlmUsage
+from KernelHarness.optimizer import (
     OptimizationConfig,
     OptimizationResult,
     OptRoundRecord,
     optimize_kernel,
 )
-from nano_kernel_agent.synthesizer import (
+from KernelHarness.synthesizer import (
     AttemptRecord,
     SynthesisConfig,
     SynthesisResult,
@@ -61,7 +61,7 @@ def _round_to_trace(rec: OptRoundRecord) -> dict[str, object]:
 
 @dataclass(frozen=True, slots=True)
 class AgentResult:
-    """Complete outcome of an end-to-end nano-KernelAgent run."""
+    """Complete outcome of an end-to-end KernelHarness run."""
 
     task_name: str
     task_path: Path
@@ -205,7 +205,7 @@ def run_agent(
     on_synth_attempt: Callable[[AttemptRecord], None] | None = None,
     on_opt_round: Callable[[OptRoundRecord], None] | None = None,
 ) -> AgentResult:
-    """Execute the full nano-KernelAgent pipeline on a KernelBench task."""
+    """Execute the full KernelHarness pipeline on a KernelBench task."""
     task_file = Path(task_path).resolve()
     if not task_file.is_file():
         raise FileNotFoundError(f"Task file not found: {task_file}")

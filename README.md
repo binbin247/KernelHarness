@@ -1,4 +1,4 @@
-# nano-KernelAgent
+# KernelHarness
 
 A clean, readable, pure-Triton prototype distilling the core workflow of `meta-pytorch/KernelAgent`:
 
@@ -9,7 +9,7 @@ A clean, readable, pure-Triton prototype distilling the core workflow of `meta-p
 ## Project Structure
 
 ```text
-nano_kernel_agent/
+KernelHarness/
 ├── gpu_specs.py        # Dynamic CUDA device probing + architecture Playbooks (sm_89/sm_90/...)
 ├── llm.py              # Streaming OpenAI-compatible LLM client with token accounting & retries
 ├── prompts/            # Jinja2 prompt templates (6 .j2 files) + structured output parsers
@@ -19,7 +19,7 @@ nano_kernel_agent/
 ├── optimizer.py        # Phase 2: NCU-guided Roofline optimization loop
 ├── agent.py            # End-to-end orchestrator (Baseline -> Phase 1 -> Phase 2 -> trace.json)
 ├── cli.py              # Unified CLI with live run.log capture & Rich summary table
-└── __main__.py         # Enables `python -m nano_kernel_agent`
+└── __main__.py         # Enables `python -m KernelHarness`
 tasks/                  # KernelBench-compatible BF16 tasks (add_rmsnorm, matmul_gemm, gemm_epilogue)
 tests/                  # Offline unit tests + opt-in `@pytest.mark.gpu` smoke tests
 ```
@@ -44,26 +44,26 @@ OPENAI_MODEL=deepseek/deepseek-v4.1-flash
 
 ```bash
 # Full end-to-end run (Baseline -> Phase 1 -> Phase 2, auto-archived to runs/<task>_<timestamp>/):
-CUDA_VISIBLE_DEVICES=7 .venv/bin/python -m nano_kernel_agent   --task tasks/add_rmsnorm.py
+CUDA_VISIBLE_DEVICES=7 .venv/bin/python -m KernelHarness   --task tasks/add_rmsnorm.py
 
 # Phase 1 only (skips Phase 2 optimization):
-CUDA_VISIBLE_DEVICES=7 .venv/bin/python -m nano_kernel_agent   --task tasks/add_rmsnorm.py --max-rounds 0
+CUDA_VISIBLE_DEVICES=7 .venv/bin/python -m KernelHarness   --task tasks/add_rmsnorm.py --max-rounds 0
 
 # Optimize an existing Triton kernel directly (skips Phase 1):
-CUDA_VISIBLE_DEVICES=7 .venv/bin/python -m nano_kernel_agent   --task tasks/add_rmsnorm.py   --init-kernel path/to/best.py
+CUDA_VISIBLE_DEVICES=7 .venv/bin/python -m KernelHarness   --task tasks/add_rmsnorm.py   --init-kernel path/to/best.py
 
 # Dry run without writing any files (no run.log, trace.json, kernels, or NCU CSVs):
-CUDA_VISIBLE_DEVICES=7 .venv/bin/python -m nano_kernel_agent   --task tasks/add_rmsnorm.py --no-save
+CUDA_VISIBLE_DEVICES=7 .venv/bin/python -m KernelHarness   --task tasks/add_rmsnorm.py --no-save
 ```
 
 ### Standalone Utility CLIs
 
 ```bash
 # Standalone NCU profiling (pass `--csv-path` to persist the raw CSV):
-CUDA_VISIBLE_DEVICES=7 .venv/bin/python -m nano_kernel_agent.profiling.profiler   --task tasks/add_rmsnorm.py --kernel path/to/best.py --csv-path runs/ncu/profile.csv
+CUDA_VISIBLE_DEVICES=7 .venv/bin/python -m KernelHarness.profiling.profiler   --task tasks/add_rmsnorm.py --kernel path/to/best.py --csv-path runs/ncu/profile.csv
 
 # Standalone baseline or candidate evaluation:
-CUDA_VISIBLE_DEVICES=7 .venv/bin/python -m nano_kernel_agent.evaluation.evaluator   --task tasks/add_rmsnorm.py
+CUDA_VISIBLE_DEVICES=7 .venv/bin/python -m KernelHarness.evaluation.evaluator   --task tasks/add_rmsnorm.py
 ```
 
 ## Testing & Linting

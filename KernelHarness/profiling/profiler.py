@@ -15,9 +15,9 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from nano_kernel_agent.evaluation.ast_checker import find_triton_kernels
-from nano_kernel_agent.evaluation.evaluator import run_isolated
-from nano_kernel_agent.profiling.metric_schema import (
+from KernelHarness.evaluation.ast_checker import find_triton_kernels
+from KernelHarness.evaluation.evaluator import run_isolated
+from KernelHarness.profiling.metric_schema import (
     COMPUTE_SOL,
     MEMORY_SOL,
     NCU_DETAIL_GROUPS,
@@ -29,7 +29,7 @@ from nano_kernel_agent.profiling.metric_schema import (
     UNDERUTILIZED_THRESHOLD,
     MetricSpec,
 )
-from nano_kernel_agent.profiling.profiler_worker import NVTX_RANGE_NAME
+from KernelHarness.profiling.profiler_worker import NVTX_RANGE_NAME
 
 _PERM_MARKERS = ("ERR_NVGPUCTRPERM", "profiling permissions", "requires root")
 
@@ -272,7 +272,7 @@ def profile_kernel(
         saved_csv = Path(csv_path).resolve()
         saved_csv.parent.mkdir(parents=True, exist_ok=True)
 
-    with tempfile.TemporaryDirectory(prefix="nano_ncu_") as tmp:
+    with tempfile.TemporaryDirectory(prefix="KernelHarness_ncu_") as tmp:
         tmp_dir = Path(tmp)
         out_csv = saved_csv if saved_csv is not None else tmp_dir / "ncu.csv"
         worker_args = [
@@ -309,7 +309,7 @@ def profile_kernel(
             f"--metrics={','.join(NCU_METRIC_KEYS)}",
             sys.executable,
             "-m",
-            "nano_kernel_agent.profiling.profiler_worker",
+            "KernelHarness.profiling.profiler_worker",
             *worker_args,
         ]
         if err := _run_ncu_command(cmd, env, timeout_s):

@@ -1,4 +1,4 @@
-"""Offline unit tests for nano_kernel_agent.llm."""
+"""Offline unit tests for KernelHarness.llm."""
 
 from __future__ import annotations
 
@@ -8,8 +8,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from nano_kernel_agent import llm
-from nano_kernel_agent.llm import (
+from KernelHarness import llm
+from KernelHarness.llm import (
     LlmClient,
     LlmConfig,
     LlmResponse,

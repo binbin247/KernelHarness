@@ -6,11 +6,11 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from nano_kernel_agent.evaluation import EvalConfig, EvaluationResult, evaluate_kernel
-from nano_kernel_agent.gpu_specs import GpuProfile, probe_gpu_profile
-from nano_kernel_agent.llm import LlmClient
-from nano_kernel_agent.profiling import ProfileResult, profile_kernel
-from nano_kernel_agent.prompts import (
+from KernelHarness.evaluation import EvalConfig, EvaluationResult, evaluate_kernel
+from KernelHarness.gpu_specs import GpuProfile, probe_gpu_profile
+from KernelHarness.llm import LlmClient
+from KernelHarness.profiling import ProfileResult, profile_kernel
+from KernelHarness.prompts import (
     BottleneckDiagnosis,
     CodeExtractionError,
     Reflexion,

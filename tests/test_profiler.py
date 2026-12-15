@@ -1,4 +1,4 @@
-"""Offline unit tests for nano_kernel_agent.profiling."""
+"""Offline unit tests for KernelHarness.profiling."""
 
 from __future__ import annotations
 
@@ -8,8 +8,8 @@ from pathlib import Path
 
 import pytest
 
-from nano_kernel_agent.profiling import profiler
-from nano_kernel_agent.profiling.metric_schema import (
+from KernelHarness.profiling import profiler
+from KernelHarness.profiling.metric_schema import (
     COMPUTE_SOL,
     MEMORY_SOL,
     NCU_ALL_METRICS,
@@ -17,7 +17,7 @@ from nano_kernel_agent.profiling.metric_schema import (
     SM_CYCLES,
     TENSOR_CORE,
 )
-from nano_kernel_agent.profiling.profiler import (
+from KernelHarness.profiling.profiler import (
     ProfileResult,
     classify_bottleneck,
     extract_triton_kernel_names,
@@ -217,7 +217,7 @@ def test_profiler_worker_releases_ref_model_before_loading_inputs(
     import sys
     from types import ModuleType, SimpleNamespace
 
-    from nano_kernel_agent.profiling import profiler_worker
+    from KernelHarness.profiling import profiler_worker
 
     events: list[str] = []
 

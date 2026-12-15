@@ -1,4 +1,4 @@
-# Agent Workflow for nano-KernelAgent
+# Agent Workflow for KernelHarness
 
 Practical environment setup, runtime constraints, and verification commands. The design principles in `AGENTS.md` take priority over everything here.
 

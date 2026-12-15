@@ -6,9 +6,9 @@ import argparse
 from collections.abc import Sequence
 from pathlib import Path
 
-from nano_kernel_agent.evaluation.evaluator_worker import flush_l2_cache, load_module
+from KernelHarness.evaluation.evaluator_worker import flush_l2_cache, load_module
 
-NVTX_RANGE_NAME = "nano_target"
+NVTX_RANGE_NAME = "KernelHarness_target"
 
 
 def run_target(
@@ -20,13 +20,13 @@ def run_target(
     """Warm up, flush L2, and run one NVTX-scoped forward pass for NCU."""
     import torch
 
-    task_mod = load_module(task_path, "_nano_prof_task")
+    task_mod = load_module(task_path, "_KernelHarness_prof_task")
     torch.manual_seed(seed)
     init_inputs = list(task_mod.get_init_inputs())
     ref_model = task_mod.Model(*init_inputs).to("cuda").eval()
 
     if candidate_path is not None:
-        cand_mod = load_module(candidate_path, "_nano_prof_candidate")
+        cand_mod = load_module(candidate_path, "_KernelHarness_prof_candidate")
         torch.manual_seed(seed)
         target = cand_mod.ModelNew(*init_inputs).to("cuda").eval()
         ref_state = ref_model.state_dict()

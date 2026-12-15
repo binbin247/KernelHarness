@@ -1,4 +1,4 @@
-# Dependencies for nano-KernelAgent (pure Triton prototype)
+# Dependencies for KernelHarness (pure Triton prototype)
 # Tested with Python 3.12.16 on Linux x86_64 (Ubuntu 20.04 / GLIBC 2.31, NVIDIA L40S SM89).
 # Uses Aliyun PyPI mirror for fast, reliable downloads in domestic/restricted networks.
 --index-url https://mirrors.aliyun.com/pypi/simple

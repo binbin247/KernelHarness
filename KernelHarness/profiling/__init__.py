@@ -1,6 +1,6 @@
 """NCU profiling and SOL Roofline analysis subpackage."""
 
-from nano_kernel_agent.profiling.profiler import (
+from KernelHarness.profiling.profiler import (
     KernelProfile,
     ProfileResult,
     profile_kernel,

@@ -1,4 +1,4 @@
-# nano-KernelAgent 设计方案
+# KernelHarness 设计方案
 
 > **定位**：参考 [meta-pytorch/KernelAgent](https://github.com/meta-pytorch/KernelAgent) 的核心设计思想搭建的**独立、极简、直观** GPU 算子优化 Agent 原型（目标控制在 6 个核心文件、~700–800 行代码，半小时内可完整通读并跑通全闭环）。
 
@@ -73,7 +73,7 @@ flowchart LR
 ## 四、目录结构与 6 个核心模块契约
 
 ```text
-nano_kernel_agent/
+KernelHarness/
 ├── AGENTS.md
 ├── requirements.txt
 ├── ruff.toml
@@ -82,7 +82,7 @@ nano_kernel_agent/
 ├── docs/
 │   ├── design_plan.md          # 本文档
 │   └── agent-workflow.md       # 环境、命令与 lint 规范
-├── nano_kernel_agent/          # 核心包（6 个文件，~700–800 行）
+├── KernelHarness/              # 核心包（6 个文件，~700–800 行）
 │   ├── __init__.py
 │   ├── gpu_specs.py            # 动态 GPU 探测 + 轻量静态规格补充表（L40S/H800/H100/A100/4090/3090）+ 架构 Playbook
 │   ├── evaluation/             # AST 反作弊 + 隔离评测与基准测速子包
@@ -104,7 +104,7 @@ nano_kernel_agent/
 │   ├── optimizer.py            # Phase 2：NCU 硬件引导 Diagnose → Optimize → Evaluate → Reflexion 迭代优化
 │   ├── agent.py                # 全流程总编排（Baseline → synthesizer → optimizer → 实验落盘与汇总）
 │   ├── cli.py                  # 统一命令行入口（UTF-8 stdio、Rich 汇总表、默认 runs/<task>_<ts>/ 归档）
-│   └── __main__.py             # 支持 `python -m nano_kernel_agent --task ...` 直接执行
+│   └── __main__.py             # 支持 `python -m KernelHarness --task ...` 直接执行
 ├── tasks/                      # 标准 KernelBench 格式自包含任务
 │   ├── add_rmsnorm.py          # Memory-bound: Residual Add + RMSNorm (BF16)
 │   ├── matmul_gemm.py          # Compute-bound: Square GEMM (KernelBench L1 #1, BF16)
@@ -138,7 +138,7 @@ LLM 生成的候选 Triton 文件对应遵循 KernelBench 的 `ModelNew` 契约�
 
 ### 3. `profiling/`：NCU Profiler + 18 指标 Schema + Roofline 三分类
 - **二进制探测**：优先 `shutil.which("ncu")`，自动回退 `/usr/local/cuda/bin/ncu` 及 `/usr/local/cuda*/bin/ncu`；不可用时优雅降级不阻断主流程。
-- **NVTX 精准圈选**：`profiler_worker.py` 先 warmup → 刷 L2 → `nvtx.range_push("nano_target")` → 执行 1 次 `forward()` → `range_pop()`；通过 `--csv --page=raw --print-units base --nvtx --nvtx-include "nano_target/" --log-file=...` 采集；传入 `csv_path` 时持久化 CSV，否则写入临时目录自动清理。
+- **NVTX 精准圈选**：`profiler_worker.py` 先 warmup → 刷 L2 → `nvtx.range_push("KernelHarness_target")` → 执行 1 次 `forward()` → `range_pop()`；通过 `--csv --page=raw --print-units base --nvtx --nvtx-include "KernelHarness_target/" --log-file=...` 采集；传入 `csv_path` 时持久化 CSV，否则写入临时目录自动清理。
 - **单源 18 个 `MetricSpec` 指标（`metric_schema.py`）**：
   - **Core（4）**：`COMPUTE_SOL`、`MEMORY_SOL`、`TENSOR_CORE`、`SM_CYCLES`；
   - **Memory & Cache（6）**：DRAM SOL、DRAM Read (MiB)、DRAM Write (MiB)、L1 Hit、L2 Hit、Global Load Coalescing；
@@ -151,7 +151,7 @@ LLM 生成的候选 Triton 文件对应遵循 KernelBench 的 `ModelNew` 契约�
 
 ### 4. `synthesizer.py`、`optimizer.py`、`agent.py` & `llm.py`：双阶段闭环与落盘
 - **`llm.py`**：OpenAI-compatible 流式客户端（`stream=True` + `stream_options={"include_usage": True}`，支持中途断连指数退避重试，`LlmConfig.reasoning_effort` 默认 `"high"`）。
-- **Phase 1（`synthesizer.py`）**：单流「合成 → 评测 → 修复」闭环（默认 `max_repair_rounds=5`），与 Phase 2 / Baseline 共享 `EvalConfig`，统一由 `python -m nano_kernel_agent` 调度（只跑 Phase 1 可传 `--max-rounds 0`）。
+- **Phase 1（`synthesizer.py`）**：单流「合成 → 评测 → 修复」闭环（默认 `max_repair_rounds=5`），与 Phase 2 / Baseline 共享 `EvalConfig`，统一由 `python -m KernelHarness` 调度（只跑 Phase 1 可传 `--max-rounds 0`）。
 - **Phase 2（`optimizer.py`）**：NCU 硬件引导迭代优化（默认 `max_rounds=5`、`patience=3`、`min_improvement_pct=1.0`、`max_repair_per_round=1`）：
   - 择优只看 `evaluator` 实测刷 L2 `median_ms`，不限制 `kernel_count`；
   - Roofline 早停保险丝必须同时满足 `at_roofline`、`kernel_count == 1` 且已完成至少 1 轮优化；

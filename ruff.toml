@@ -43,9 +43,9 @@ ignore = [
 ]
 
 [lint.per-file-ignores]
-"!nano_kernel_agent/**" = ["INP"]
+"!KernelHarness/**" = ["INP"]
 # packages re-export their submodules
-"nano_kernel_agent/**/__init__.py" = ["F403"]
+"KernelHarness/**/__init__.py" = ["F403"]
 # test args are mostly pytest fixtures, which don't benefit from descriptions
 "tests/**" = ["D417"]
 

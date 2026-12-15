@@ -1,4 +1,4 @@
-"""Offline unit tests for nano_kernel_agent.agent and nano_kernel_agent.cli."""
+"""Offline unit tests for KernelHarness.agent and KernelHarness.cli."""
 
 from __future__ import annotations
 
@@ -12,19 +12,19 @@ from typing import cast
 import pytest
 from rich.console import Console
 
-from nano_kernel_agent import agent, cli
-from nano_kernel_agent.agent import AgentConfig, run_agent
-from nano_kernel_agent.evaluation import BaselineResult, EvalConfig, EvaluationResult
-from nano_kernel_agent.gpu_specs import GpuProfile, build_gpu_profile
-from nano_kernel_agent.llm import LlmUsage
-from nano_kernel_agent.optimizer import (
+from KernelHarness import agent, cli
+from KernelHarness.agent import AgentConfig, run_agent
+from KernelHarness.evaluation import BaselineResult, EvalConfig, EvaluationResult
+from KernelHarness.gpu_specs import GpuProfile, build_gpu_profile
+from KernelHarness.llm import LlmUsage
+from KernelHarness.optimizer import (
     OptimizationConfig,
     OptimizationResult,
     OptRoundRecord,
 )
-from nano_kernel_agent.profiling import KernelProfile, ProfileResult
-from nano_kernel_agent.prompts import BottleneckDiagnosis, Reflexion
-from nano_kernel_agent.synthesizer import (
+from KernelHarness.profiling import KernelProfile, ProfileResult
+from KernelHarness.prompts import BottleneckDiagnosis, Reflexion
+from KernelHarness.synthesizer import (
     AttemptRecord,
     SynthesisConfig,
     SynthesisResult,

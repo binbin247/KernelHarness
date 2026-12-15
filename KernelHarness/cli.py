@@ -1,4 +1,4 @@
-"""Unified CLI entrypoint for nano-KernelAgent."""
+"""Unified CLI entrypoint for KernelHarness."""
 
 from __future__ import annotations
 
@@ -15,12 +15,12 @@ from typing import TextIO
 from rich.console import Console
 from rich.table import Table
 
-from nano_kernel_agent.agent import AgentConfig, AgentResult, run_agent
-from nano_kernel_agent.evaluation import EvalConfig
-from nano_kernel_agent.gpu_specs import probe_gpu_profile
-from nano_kernel_agent.llm import LlmClient, LlmConfig
-from nano_kernel_agent.optimizer import OptimizationConfig, OptRoundRecord
-from nano_kernel_agent.synthesizer import AttemptRecord, SynthesisConfig
+from KernelHarness.agent import AgentConfig, AgentResult, run_agent
+from KernelHarness.evaluation import EvalConfig
+from KernelHarness.gpu_specs import probe_gpu_profile
+from KernelHarness.llm import LlmClient, LlmConfig
+from KernelHarness.optimizer import OptimizationConfig, OptRoundRecord
+from KernelHarness.synthesizer import AttemptRecord, SynthesisConfig
 
 DEFAULT_RUNS_ROOT = Path("runs")
 _ANSI_ESCAPE_RE = re.compile(
@@ -133,7 +133,7 @@ def render_summary(result: AgentResult, console: Console | None = None) -> None:
     eager_ms = result.baseline.eager_ms
     compile_ms = result.baseline.compile_ms
 
-    table = Table(title=f"nano-KernelAgent Summary — {result.task_name}")
+    table = Table(title=f"KernelHarness Summary — {result.task_name}")
     table.add_column("Implementation", style="bold")
     table.add_column("Latency (ms)", justify="right")
     table.add_column("vs Eager", justify="right")
@@ -177,7 +177,7 @@ def render_summary(result: AgentResult, console: Console | None = None) -> None:
 def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     synth_cfg, opt_cfg, eval_cfg = SynthesisConfig(), OptimizationConfig(), EvalConfig()
     parser = argparse.ArgumentParser(
-        prog="nano-kernel-agent",
+        prog="KernelHarness",
         description="End-to-end pure-Triton kernel synthesis and NCU optimization.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )

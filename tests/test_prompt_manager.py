@@ -1,4 +1,4 @@
-"""Offline unit tests for nano_kernel_agent.prompts (zero OpenAI dependency)."""
+"""Offline unit tests for KernelHarness.prompts (zero OpenAI dependency)."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 from jinja2 import UndefinedError
 
-from nano_kernel_agent.prompts import (
+from KernelHarness.prompts import (
     BottleneckDiagnosis,
     CodeExtractionError,
     Reflexion,

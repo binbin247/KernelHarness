@@ -1,4 +1,4 @@
-"""Unit and opt-in GPU tests for nano_kernel_agent.evaluation."""
+"""Unit and opt-in GPU tests for KernelHarness.evaluation."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from nano_kernel_agent.evaluation import (
+from KernelHarness.evaluation import (
     BaselineResult,
     EvalConfig,
     EvaluationResult,
@@ -402,7 +402,7 @@ def test_compare_outputs_chunked_preserves_inputs_and_detects_mismatches(
 def test_worker_isolates_triton_and_inductor_cache_dirs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from nano_kernel_agent.evaluation import evaluator
+    from KernelHarness.evaluation import evaluator
 
     task_file = tmp_path / "dummy_task.py"
     task_file.write_text("pass\n", encoding="utf-8")

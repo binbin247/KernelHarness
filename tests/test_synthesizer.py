@@ -1,4 +1,4 @@
-"""Offline unit tests for nano_kernel_agent.synthesizer."""
+"""Offline unit tests for KernelHarness.synthesizer."""
 
 from __future__ import annotations
 
@@ -6,11 +6,11 @@ from pathlib import Path
 
 import pytest
 
-from nano_kernel_agent import synthesizer
-from nano_kernel_agent.evaluation import EvaluationResult
-from nano_kernel_agent.gpu_specs import GpuProfile, build_gpu_profile
-from nano_kernel_agent.llm import LlmResponse, LlmUsage
-from nano_kernel_agent.synthesizer import (
+from KernelHarness import synthesizer
+from KernelHarness.evaluation import EvaluationResult
+from KernelHarness.gpu_specs import GpuProfile, build_gpu_profile
+from KernelHarness.llm import LlmResponse, LlmUsage
+from KernelHarness.synthesizer import (
     AttemptRecord,
     SynthesisConfig,
     synthesize_kernel,

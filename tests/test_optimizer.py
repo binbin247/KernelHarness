@@ -1,4 +1,4 @@
-"""Offline unit tests for nano_kernel_agent.optimizer."""
+"""Offline unit tests for KernelHarness.optimizer."""
 
 from __future__ import annotations
 
@@ -7,17 +7,17 @@ from pathlib import Path
 
 import pytest
 
-from nano_kernel_agent import optimizer
-from nano_kernel_agent.evaluation import EvaluationResult
-from nano_kernel_agent.gpu_specs import GpuProfile, build_gpu_profile
-from nano_kernel_agent.llm import LlmResponse, LlmUsage
-from nano_kernel_agent.optimizer import (
+from KernelHarness import optimizer
+from KernelHarness.evaluation import EvaluationResult
+from KernelHarness.gpu_specs import GpuProfile, build_gpu_profile
+from KernelHarness.llm import LlmResponse, LlmUsage
+from KernelHarness.optimizer import (
     OptimizationConfig,
     OptRoundRecord,
     optimize_kernel,
 )
-from nano_kernel_agent.profiling import KernelProfile, ProfileResult
-from nano_kernel_agent.profiling.metric_schema import (
+from KernelHarness.profiling import KernelProfile, ProfileResult
+from KernelHarness.profiling.metric_schema import (
     COMPUTE_SOL,
     MEMORY_SOL,
     SM_CYCLES,

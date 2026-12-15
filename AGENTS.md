@@ -1,8 +1,8 @@
-# Agent Instructions for nano-KernelAgent
+# Agent Instructions for KernelHarness
 
 ## Design Principles
 
-This is your project and your codebase: keep it clean, transparent, and minimal. `nano-KernelAgent` is a compact prototype distilling the core ideas of `meta-pytorch/KernelAgent` into a small, readable pure-Triton codebase (~6 core modules). When making any change, consider how maintainability and readability would be affected if many similar changes were made over time.
+This is your project and your codebase: keep it clean, transparent, and minimal. `KernelHarness` is a compact prototype distilling the core ideas of `meta-pytorch/KernelAgent` into a small, readable pure-Triton codebase (~6 core modules). When making any change, consider how maintainability and readability would be affected if many similar changes were made over time.
 
 ### New Features and Functionality
 
@@ -12,19 +12,19 @@ Treat core parts and paths of the code much more carefully than others. Changes 
 
 #### Core Files
 
-- `nano_kernel_agent/gpu_specs.py`: Dynamic GPU property probing, lightweight static datasheet supplement table, and architecture Playbooks (`sm_89`/`sm_90`/`sm_80`/`sm_86`).
-- `nano_kernel_agent/llm.py`: Minimal OpenAI-compatible chat completion client (`LlmConfig`, `LlmClient`, `LlmResponse`, `LlmUsage`).
-- `nano_kernel_agent/prompts/prompt_manager.py`: Jinja2 prompt renderer and structured output parsers for `nano_kernel_agent/prompts/templates/*.j2`.
-- `nano_kernel_agent/profiling/metric_schema.py`: Single source of truth for NCU metric definitions (`MetricSpec`) and Roofline thresholds.
-- `nano_kernel_agent/profiling/profiler.py`: NVTX-scoped Nsight Compute (NCU) raw-CSV profiler and SOL Roofline analyzer.
-- `nano_kernel_agent/profiling/profiler_worker.py`: Standalone GPU subprocess worker invoked under NCU (warmup, L2 flush, NVTX range).
-- `nano_kernel_agent/evaluation/ast_checker.py`: Static AST contract and anti-reward-hacking checker for Triton `ModelNew` candidates.
-- `nano_kernel_agent/evaluation/evaluator.py`: Subprocess-isolated candidate evaluator and Eager/`torch.compile` baseline benchmarker.
-- `nano_kernel_agent/evaluation/evaluator_worker.py`: Standalone GPU subprocess worker for multi-seed correctness checks, module loading (`load_module`), and L2-flushed CUDA timing (`flush_l2_cache`).
-- `nano_kernel_agent/synthesizer.py`: Phase 1 single-stream PyTorch-to-Triton synthesis and iterative repair loop (`synthesize_kernel`, `SynthesisConfig`, `SynthesisResult`).
-- `nano_kernel_agent/optimizer.py`: Phase 2 NCU-guided Roofline optimization loop with patience convergence, single-kernel Roofline safety fuse, micro-repair, and Reflexion (`optimize_kernel`, `OptimizationConfig`, `OptimizationResult`).
-- `nano_kernel_agent/agent.py`: End-to-end pipeline orchestrator chaining Baseline, Phase 1 synthesis, Phase 2 optimization, and `trace.json` / `best_kernel.py` archiving (`run_agent`, `AgentConfig`, `AgentResult`).
-- `nano_kernel_agent/cli.py`: Unified CLI entrypoint (`python -m nano_kernel_agent`) with UTF-8 stdio handling, live `run.log` capture, default `runs/<task>_<timestamp>/` (or `--run-dir`) archiving, and Rich summary table.
+- `KernelHarness/gpu_specs.py`: Dynamic GPU property probing, lightweight static datasheet supplement table, and architecture Playbooks (`sm_89`/`sm_90`/`sm_80`/`sm_86`).
+- `KernelHarness/llm.py`: Minimal OpenAI-compatible chat completion client (`LlmConfig`, `LlmClient`, `LlmResponse`, `LlmUsage`).
+- `KernelHarness/prompts/prompt_manager.py`: Jinja2 prompt renderer and structured output parsers for `KernelHarness/prompts/templates/*.j2`.
+- `KernelHarness/profiling/metric_schema.py`: Single source of truth for NCU metric definitions (`MetricSpec`) and Roofline thresholds.
+- `KernelHarness/profiling/profiler.py`: NVTX-scoped Nsight Compute (NCU) raw-CSV profiler and SOL Roofline analyzer.
+- `KernelHarness/profiling/profiler_worker.py`: Standalone GPU subprocess worker invoked under NCU (warmup, L2 flush, NVTX range).
+- `KernelHarness/evaluation/ast_checker.py`: Static AST contract and anti-reward-hacking checker for Triton `ModelNew` candidates.
+- `KernelHarness/evaluation/evaluator.py`: Subprocess-isolated candidate evaluator and Eager/`torch.compile` baseline benchmarker.
+- `KernelHarness/evaluation/evaluator_worker.py`: Standalone GPU subprocess worker for multi-seed correctness checks, module loading (`load_module`), and L2-flushed CUDA timing (`flush_l2_cache`).
+- `KernelHarness/synthesizer.py`: Phase 1 single-stream PyTorch-to-Triton synthesis and iterative repair loop (`synthesize_kernel`, `SynthesisConfig`, `SynthesisResult`).
+- `KernelHarness/optimizer.py`: Phase 2 NCU-guided Roofline optimization loop with patience convergence, single-kernel Roofline safety fuse, micro-repair, and Reflexion (`optimize_kernel`, `OptimizationConfig`, `OptimizationResult`).
+- `KernelHarness/agent.py`: End-to-end pipeline orchestrator chaining Baseline, Phase 1 synthesis, Phase 2 optimization, and `trace.json` / `best_kernel.py` archiving (`run_agent`, `AgentConfig`, `AgentResult`).
+- `KernelHarness/cli.py`: Unified CLI entrypoint (`python -m KernelHarness`) with UTF-8 stdio handling, live `run.log` capture, default `runs/<task>_<timestamp>/` (or `--run-dir`) archiving, and Rich summary table.
 
 ### Bug Fixes
 

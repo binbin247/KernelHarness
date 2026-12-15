@@ -263,8 +263,8 @@ def run_evaluate(
 ) -> dict[str, object]:
     """Verify candidate ModelNew correctness across seeds and optionally benchmark."""
     try:
-        task_mod = load_module(task_path, "_nano_eval_task")
-        cand_mod = load_module(kernel_path, "_nano_eval_candidate")
+        task_mod = load_module(task_path, "_KernelHarness_eval_task")
+        cand_mod = load_module(kernel_path, "_KernelHarness_eval_candidate")
     except Exception:
         return _fail("compile", traceback.format_exc())
 
@@ -333,7 +333,7 @@ def run_baseline(
     import torch
 
     try:
-        task_mod = load_module(task_path, "_nano_eval_task")
+        task_mod = load_module(task_path, "_KernelHarness_eval_task")
         _seed_all(seed)
         init_inputs = list(task_mod.get_init_inputs())
         ref_model = task_mod.Model(*init_inputs).to("cuda").eval()
