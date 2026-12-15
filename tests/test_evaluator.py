@@ -513,7 +513,10 @@ def test_build_worker_pythonpath_isolates_external_venv(
     host_site = [p for p in sys.path if "site-packages" in p]
     for sp in host_site:
         assert sp not in parts
-    assert resolve_python_exe(ext_py) == str(ext_py.resolve())
+    link_py = tmp_path / "symlink_venv" / "bin" / "python"
+    link_py.parent.mkdir(parents=True)
+    link_py.symlink_to(ext_py)
+    assert resolve_python_exe(link_py) == os.path.abspath(link_py)
 
 
 def test_evaluate_and_baseline_forward_python_exe_and_custom_fields(

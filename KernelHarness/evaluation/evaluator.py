@@ -122,16 +122,15 @@ def run_isolated(
 
 
 def resolve_python_exe(python_exe: str | Path | None) -> str:
-    """Return resolved target Python path or current `sys.executable`."""
-    return str(Path(python_exe).resolve()) if python_exe is not None else sys.executable
+    """Return absolute target Python path preserving venv symlinks."""
+    return os.path.abspath(python_exe) if python_exe is not None else sys.executable
 
 
 def build_worker_pythonpath(python_exe: str | Path | None) -> str:
     """Build `PYTHONPATH` without leaking host site-packages into external venvs."""
     repo_root = str(Path(__file__).resolve().parents[2])
-    if (
-        python_exe is None
-        or Path(python_exe).resolve() == Path(sys.executable).resolve()
+    if python_exe is None or os.path.abspath(python_exe) == os.path.abspath(
+        sys.executable
     ):
         return os.pathsep.join([repo_root, *sys.path])
     existing = os.environ.get("PYTHONPATH", "")
