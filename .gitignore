@@ -28,6 +28,3 @@ logs/
 outputs/
 runs/
 benchmark/
-
-# Local tasks
-/tasks/
