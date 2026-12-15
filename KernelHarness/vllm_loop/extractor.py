@@ -265,7 +265,9 @@ def _build_extraction_prompt(
         "   - Dynamic token dim (`num_tokens`) MUST be a runtime int, NOT "
         "`tl.constexpr`, covering decode (T=1..8) and prefill (T=1024+).\n"
         "   - CUDA Graph safe (no `.item()`, `.cpu()`, or host sync in forward).\n"
-        "   - Exact numerical semantics matching vLLM (e.g. GemmaRMSNorm `1 + w`).\n"
+        "   - Exact numerical & BF16/FP16 rounding semantics matching vLLM "
+        "(e.g. GemmaRMSNorm `1 + w`, SiluAndMul `silu(gate).to(dtype) * up`) "
+        "so 64+ layers accumulate zero logprob drift.\n"
         '2. Set module constants: `BASELINE_LABEL = "vLLM"` and '
         "`CHECK_CUDA_GRAPH = True`.\n"
         "3. Define `class Model(nn.Module)` using pure PyTorch math (no vLLM "

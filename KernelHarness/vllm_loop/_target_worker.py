@@ -158,7 +158,13 @@ def _run_e2e(
         d1_sp = SamplingParams(**dict(mod.get_sampling_params("decode_b1")))
         d4_sp = SamplingParams(**dict(mod.get_sampling_params("decode_b4")))
 
-        # Warmup outside NVTX measurement window
+        # Warmup BOTH prefill (large T) and decode (small T) outside measurement window
+        # so multi-branch Triton kernels JIT-compile every specialization before timing.
+        _ = llm.generate(
+            prefill_prompts[-1:],
+            SamplingParams(temperature=0.0, max_tokens=1, ignore_eos=True),
+            use_tqdm=False,
+        )
         _ = llm.generate(
             decode_prompts[:1],
             SamplingParams(temperature=0.0, max_tokens=4, ignore_eos=True),
