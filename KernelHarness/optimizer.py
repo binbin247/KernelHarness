@@ -219,6 +219,7 @@ def _profile_best(
     task_file: Path,
     kernel_code: str,
     cfg: OptimizationConfig,
+    eval_cfg: EvalConfig,
     round_idx: int,
     run_dir: Path | None,
     emit: Callable[[str], None],
@@ -234,6 +235,7 @@ def _profile_best(
         warmup=cfg.profile_warmup,
         timeout_s=cfg.profile_timeout_s,
         csv_path=csv_path,
+        python_exe=eval_cfg.python_exe,
     )
     if prof.ok and prof.profile is not None:
         kp = prof.profile
@@ -393,6 +395,7 @@ def optimize_kernel(
                 task_file=task_file,
                 kernel_code=best_code,
                 cfg=cfg,
+                eval_cfg=eval_cfg,
                 round_idx=round_idx,
                 run_dir=run_dir,
                 emit=emit,

@@ -16,7 +16,11 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from KernelHarness.evaluation.ast_checker import find_triton_kernels
-from KernelHarness.evaluation.evaluator import run_isolated
+from KernelHarness.evaluation.evaluator import (
+    build_worker_pythonpath,
+    resolve_python_exe,
+    run_isolated,
+)
 from KernelHarness.profiling.metric_schema import (
     COMPUTE_SOL,
     MEMORY_SOL,
@@ -260,6 +264,7 @@ def profile_kernel(
     timeout_s: float = 120.0,
     ncu_bin: str | None = None,
     csv_path: str | Path | None = None,
+    python_exe: str | Path | None = None,
 ) -> ProfileResult:
     """Profile a reference or candidate Triton `ModelNew` kernel with NCU."""
     if (resolved_ncu := find_ncu_binary(ncu_bin)) is None:
@@ -290,9 +295,7 @@ def profile_kernel(
 
         env = os.environ.copy()
         env["TRITON_CACHE_DIR"] = str(tmp_dir / ".triton_cache")
-        env["PYTHONPATH"] = os.pathsep.join(
-            [str(Path(__file__).resolve().parents[2]), *sys.path]
-        )
+        env["PYTHONPATH"] = build_worker_pythonpath(python_exe)
         cmd = [
             resolved_ncu,
             "--csv",
@@ -307,7 +310,7 @@ def profile_kernel(
             f"{NVTX_RANGE_NAME}/",
             f"--log-file={out_csv}",
             f"--metrics={','.join(NCU_METRIC_KEYS)}",
-            sys.executable,
+            resolve_python_exe(python_exe),
             "-m",
             "KernelHarness.profiling.profiler_worker",
             *worker_args,

@@ -334,3 +334,36 @@ def test_profile_kernel_live_ncu_smoke(tmp_path: Path) -> None:
     assert triton_res.profile.kernel_count == 1
     assert triton_res.profile.bottleneck in {"memory", "compute", "underutilized"}
     print(f"\n[Triton]\n{triton_res.to_prompt()}")
+
+
+def test_profile_kernel_uses_custom_python_exe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    task_file = tmp_path / "task.py"
+    task_file.write_text("class Model: pass\n", encoding="utf-8")
+    ext_py = tmp_path / "vllm_venv" / "bin" / "python"
+    ext_py.parent.mkdir(parents=True)
+    ext_py.write_text("", encoding="utf-8")
+
+    monkeypatch.setattr(profiler, "find_ncu_binary", lambda _b=None: "/usr/bin/ncu")
+    captured: dict[str, object] = {}
+
+    def fake_run_ncu(cmd: list[str], env: dict[str, str], timeout_s: float) -> None:
+        _ = timeout_s
+        captured["cmd"] = cmd
+        captured["env"] = env
+        for arg in cmd:
+            if arg.startswith("--log-file="):
+                Path(arg.split("=", 1)[1]).write_text(
+                    f'"ID","Kernel Name","{COMPUTE_SOL.key}","{MEMORY_SOL.key}"\n'
+                    '"","","%","%"\n'
+                    '"0","my_kernel","10.0","85.0"\n',
+                    encoding="utf-8",
+                )
+        return None
+
+    monkeypatch.setattr(profiler, "_run_ncu_command", fake_run_ncu)
+    res = profile_kernel(task_path=task_file, python_exe=ext_py)
+    assert res.ok, res.error
+    cmd = captured["cmd"]
+    assert isinstance(cmd, list) and str(ext_py.resolve()) in cmd

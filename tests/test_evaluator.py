@@ -489,3 +489,244 @@ def test_evaluate_kernel_and_baselines_live_gpu_smoke() -> None:
         f"\n[add_rmsnorm] Eager={base.eager_ms:.3f} ms | "
         f"torch.compile={compile_s} | Triton={res.median_ms:.3f} ms"
     )
+
+
+def test_build_worker_pythonpath_isolates_external_venv(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sys
+
+    from KernelHarness.evaluation.evaluator import (
+        build_worker_pythonpath,
+        resolve_python_exe,
+    )
+
+    ext_py = tmp_path / "ext_venv" / "bin" / "python"
+    ext_py.parent.mkdir(parents=True)
+    ext_py.write_text("", encoding="utf-8")
+
+    monkeypatch.setenv("PYTHONPATH", "/custom/plugin")
+    pp = build_worker_pythonpath(ext_py)
+    parts = pp.split(os.pathsep)
+    assert parts[0] == str(REPO_ROOT)
+    assert "/custom/plugin" in parts
+    host_site = [p for p in sys.path if "site-packages" in p]
+    for sp in host_site:
+        assert sp not in parts
+    assert resolve_python_exe(ext_py) == str(ext_py.resolve())
+
+
+def test_evaluate_and_baseline_forward_python_exe_and_custom_fields(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from KernelHarness.evaluation import evaluator
+
+    task_file = tmp_path / "task.py"
+    task_file.write_text("class Model: pass\n", encoding="utf-8")
+    ext_py = tmp_path / "venv" / "bin" / "python"
+    ext_py.parent.mkdir(parents=True)
+    ext_py.write_text("", encoding="utf-8")
+
+    seen_cmds: list[list[str]] = []
+
+    def fake_run_isolated(
+        cmd: object, *, env: dict[str, str], timeout_s: float
+    ) -> tuple[int, str, str]:
+        _ = (env, timeout_s)
+        args = [str(x) for x in cmd]  # type: ignore[union-attr]
+        seen_cmds.append(args)
+        res_path = Path(args[args.index("--result-json") + 1])
+        if "baseline" in args:
+            res_path.write_text(
+                json.dumps(
+                    {
+                        "eager_ms": 2.0,
+                        "compile_ms": 1.5,
+                        "custom_ms": 0.9,
+                        "custom_label": "vLLM",
+                        "eager_per_shape_ms": {"decode": 0.5, "prefill": 3.5},
+                        "custom_per_shape_ms": {"decode": 0.2, "prefill": 1.6},
+                    }
+                ),
+                encoding="utf-8",
+            )
+        else:
+            res_path.write_text(
+                json.dumps(
+                    {
+                        "passed": True,
+                        "stage": "passed",
+                        "median_ms": 0.7,
+                        "per_shape_ms": {"decode": 0.15, "prefill": 1.25},
+                    }
+                ),
+                encoding="utf-8",
+            )
+        return (0, "", "")
+
+    monkeypatch.setattr(evaluator, "run_isolated", fake_run_isolated)
+    cfg = EvalConfig(python_exe=ext_py, check_cuda_graph=True)
+    base = benchmark_baselines(task_path=task_file, config=cfg)
+    assert base.ok and base.custom_ms == 0.9 and base.reference_ms == 0.9
+    assert base.custom_label == "vLLM"
+    assert base.custom_per_shape_ms == {"decode": 0.2, "prefill": 1.6}
+    assert seen_cmds[0][0] == str(ext_py.resolve())
+
+    ev = evaluate_kernel(
+        task_path=task_file, kernel_code=VALID_GEMM_EPILOGUE, config=cfg
+    )
+    assert ev.passed and ev.median_ms == 0.7
+    assert ev.per_shape_ms == {"decode": 0.15, "prefill": 1.25}
+    assert seen_cmds[1][0] == str(ext_py.resolve())
+    assert "--check-cuda-graph" in seen_cmds[1]
+
+
+@pytest.mark.gpu
+def test_multishape_cudagraph_custom_baseline_and_ext_venv_live_gpu(
+    tmp_path: Path,
+) -> None:
+    """Live GPU test for multi-shape, CUDA Graph, custom baseline, and vLLM venv."""
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA device not available")
+
+    task_file = tmp_path / "add_rmsnorm_vllm_style.py"
+    task_file.write_text(
+        """
+import torch
+import torch.nn as nn
+
+BASELINE_LABEL = "vLLM-Ref"
+CHECK_CUDA_GRAPH = True
+
+
+class Model(nn.Module):
+    def __init__(self, hidden_size: int, eps: float = 1e-6) -> None:
+        super().__init__()
+        self.hidden_size = hidden_size
+        self.eps = eps
+        self.weight = nn.Parameter(torch.randn(hidden_size, dtype=torch.bfloat16))
+
+    def forward(self, x: torch.Tensor, residual: torch.Tensor) -> torch.Tensor:
+        hidden = (x + residual).float()
+        rms = torch.rsqrt(hidden.pow(2).mean(dim=-1, keepdim=True) + self.eps)
+        return (hidden * rms).to(x.dtype) * self.weight
+
+
+class BaselineModel(Model):
+    pass
+
+
+def get_init_inputs() -> list[object]:
+    return [1024, 1e-6]
+
+
+def get_inputs() -> list[torch.Tensor]:
+    return [
+        torch.randn(4, 128, 1024, dtype=torch.bfloat16),
+        torch.randn(4, 128, 1024, dtype=torch.bfloat16),
+    ]
+
+
+def get_test_inputs() -> list[list[torch.Tensor]]:
+    return [
+        [
+            torch.randn(1, 1, 1024, dtype=torch.bfloat16),
+            torch.randn(1, 1, 1024, dtype=torch.bfloat16),
+        ],
+        [
+            torch.randn(1, 7, 1024, dtype=torch.bfloat16),
+            torch.randn(1, 7, 1024, dtype=torch.bfloat16),
+        ],
+    ]
+
+
+def get_benchmark_cases() -> list[tuple[str, float, list[torch.Tensor]]]:
+    return [
+        (
+            "decode_t4",
+            0.7,
+            [
+                torch.randn(1, 4, 1024, dtype=torch.bfloat16),
+                torch.randn(1, 4, 1024, dtype=torch.bfloat16),
+            ],
+        ),
+        (
+            "prefill_t512",
+            0.3,
+            [
+                torch.randn(1, 512, 1024, dtype=torch.bfloat16),
+                torch.randn(1, 512, 1024, dtype=torch.bfloat16),
+            ],
+        ),
+    ]
+""",
+        encoding="utf-8",
+    )
+
+    fixture_code = (
+        REPO_ROOT / "tests" / "fixtures" / "add_rmsnorm_triton.py"
+    ).read_text(encoding="utf-8")
+
+    # 1. Valid Triton kernel passes multi-shape, CUDA Graph, and weighted benchmark
+    res = evaluate_kernel(
+        task_path=task_file,
+        kernel_code=fixture_code,
+        config=EvalConfig(seeds=(0, 1), warmup=3, repeat=10, check_cuda_graph=True),
+    )
+    assert res.passed, f"[{res.stage}] {res.error}"
+    assert res.median_ms is not None and res.median_ms > 0.0
+    assert set(res.per_shape_ms.keys()) == {"decode_t4", "prefill_t512"}
+
+    # 2. Host sync (.item()) during forward must fail CUDA Graph check
+    host_sync_code = fixture_code.replace(
+        "out = torch.empty_like(x_2d)",
+        "_ = float(x_2d[0, 0].item())\n        out = torch.empty_like(x_2d)",
+    )
+    sync_res = evaluate_kernel(
+        task_path=task_file,
+        kernel_code=host_sync_code,
+        config=EvalConfig(seeds=(0,), check_cuda_graph=True),
+        benchmark=False,
+    )
+    assert not sync_res.passed and sync_res.stage == "cudagraph"
+
+    # 3. Custom baseline + weighted per-shape measurements
+    base = benchmark_baselines(
+        task_path=task_file, config=EvalConfig(warmup=3, repeat=10)
+    )
+    assert base.ok, base.error
+    assert base.custom_ms is not None and base.custom_ms > 0.0
+    assert base.custom_label == "vLLM-Ref"
+    assert base.reference_ms == base.custom_ms
+    assert set(base.custom_per_shape_ms.keys()) == {"decode_t4", "prefill_t512"}
+
+    # 4. Cross-venv evaluation + NCU profiling inside targets/vllm/.venv
+    vllm_py = REPO_ROOT / "targets" / "vllm" / ".venv" / "bin" / "python"
+    if vllm_py.is_file():
+        from KernelHarness.profiling import profile_kernel
+
+        ext_res = evaluate_kernel(
+            task_path=task_file,
+            kernel_code=fixture_code,
+            config=EvalConfig(
+                seeds=(0,),
+                warmup=3,
+                repeat=10,
+                python_exe=vllm_py,
+                check_cuda_graph=True,
+            ),
+        )
+        assert ext_res.passed, f"[{ext_res.stage}] {ext_res.error}"
+        prof = profile_kernel(
+            task_path=task_file,
+            kernel_code=fixture_code,
+            warmup=2,
+            python_exe=vllm_py,
+        )
+        assert prof.ok and prof.profile is not None, prof.error
+        print(
+            f"\n[vLLM venv] Triton={ext_res.median_ms:.3f} ms "
+            f"(per_shape={ext_res.per_shape_ms}) | "
+            f"NCU={prof.profile.bottleneck} {prof.profile.efficiency_pct:.1f}% SOL"
+        )

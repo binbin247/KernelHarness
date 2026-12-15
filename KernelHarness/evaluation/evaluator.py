@@ -11,7 +11,7 @@ import subprocess
 import sys
 import tempfile
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from KernelHarness.evaluation.ast_checker import check_triton_code
@@ -27,6 +27,8 @@ class EvalConfig:
     timeout_s: float = 120.0
     atol: float | None = None
     rtol: float | None = None
+    python_exe: Path | None = None
+    check_cuda_graph: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,6 +41,7 @@ class EvaluationResult:
     max_abs_diff: float | None = None
     max_rel_diff: float | None = None
     median_ms: float | None = None
+    per_shape_ms: dict[str, float] = field(default_factory=dict)
 
     def feedback(self, max_chars: int = 3000) -> str:
         """Format full error feedback (tail-truncated) for LLM repair/reflexion."""
@@ -56,22 +59,41 @@ class EvaluationResult:
 
 @dataclass(frozen=True, slots=True)
 class BaselineResult:
-    """Reference median latencies (ms) for PyTorch Eager and torch.compile."""
+    """Reference median latencies (ms) for Eager, compile, and custom baseline."""
 
     eager_ms: float | None = None
     compile_ms: float | None = None
+    custom_ms: float | None = None
+    custom_label: str = ""
     error: str = ""
     compile_error: str = ""
+    custom_error: str = ""
+    eager_per_shape_ms: dict[str, float] = field(default_factory=dict)
+    custom_per_shape_ms: dict[str, float] = field(default_factory=dict)
 
     @property
     def ok(self) -> bool:
         return self.eager_ms is not None
+
+    @property
+    def reference_ms(self) -> float | None:
+        return self.custom_ms if self.custom_ms is not None else self.eager_ms
 
 
 def _opt_float(value: object) -> float | None:
     if isinstance(value, (int, float)) and not isinstance(value, bool):
         return float(value)
     return None
+
+
+def _float_map(value: object) -> dict[str, float]:
+    if not isinstance(value, Mapping):
+        return {}
+    return {
+        k: fv
+        for k, v in value.items()
+        if isinstance(k, str) and (fv := _opt_float(v)) is not None
+    }
 
 
 def run_isolated(
@@ -99,12 +121,30 @@ def run_isolated(
     return (proc.returncode, stdout, stderr)
 
 
+def resolve_python_exe(python_exe: str | Path | None) -> str:
+    """Return resolved target Python path or current `sys.executable`."""
+    return str(Path(python_exe).resolve()) if python_exe is not None else sys.executable
+
+
+def build_worker_pythonpath(python_exe: str | Path | None) -> str:
+    """Build `PYTHONPATH` without leaking host site-packages into external venvs."""
+    repo_root = str(Path(__file__).resolve().parents[2])
+    if (
+        python_exe is None
+        or Path(python_exe).resolve() == Path(sys.executable).resolve()
+    ):
+        return os.pathsep.join([repo_root, *sys.path])
+    existing = os.environ.get("PYTHONPATH", "")
+    return os.pathsep.join([repo_root, *(p for p in existing.split(os.pathsep) if p)])
+
+
 def _run_worker(
     worker_args: Sequence[str],
     *,
     result_path: Path,
     triton_cache_dir: Path,
     timeout_s: float,
+    python_exe: str | Path | None = None,
 ) -> tuple[dict[str, object] | None, str, str]:
     """Execute evaluator_worker in its own process group.
 
@@ -113,11 +153,9 @@ def _run_worker(
     env = os.environ.copy()
     env["TRITON_CACHE_DIR"] = str(triton_cache_dir)
     env["TORCHINDUCTOR_CACHE_DIR"] = str(triton_cache_dir.parent / ".inductor_cache")
-    env["PYTHONPATH"] = os.pathsep.join(
-        [str(Path(__file__).resolve().parents[2]), *sys.path]
-    )
+    env["PYTHONPATH"] = build_worker_pythonpath(python_exe)
     cmd = [
-        sys.executable,
+        resolve_python_exe(python_exe),
         "-m",
         "KernelHarness.evaluation.evaluator_worker",
         *worker_args,
@@ -189,6 +227,8 @@ def evaluate_kernel(
             worker_args.extend(["--atol", str(cfg.atol)])
         if cfg.rtol is not None:
             worker_args.extend(["--rtol", str(cfg.rtol)])
+        if cfg.check_cuda_graph:
+            worker_args.append("--check-cuda-graph")
         if not benchmark:
             worker_args.append("--no-benchmark")
 
@@ -197,6 +237,7 @@ def evaluate_kernel(
             result_path=result_path,
             triton_cache_dir=tmp_dir / ".triton_cache",
             timeout_s=cfg.timeout_s,
+            python_exe=cfg.python_exe,
         )
         if data is None:
             return EvaluationResult(passed=False, stage=err_stage, error=err_msg)
@@ -208,6 +249,7 @@ def evaluate_kernel(
             max_abs_diff=_opt_float(data.get("max_abs_diff")),
             max_rel_diff=_opt_float(data.get("max_rel_diff")),
             median_ms=_opt_float(data.get("median_ms")),
+            per_shape_ms=_float_map(data.get("per_shape_ms")),
         )
 
 
@@ -243,6 +285,7 @@ def benchmark_baselines(
             result_path=result_path,
             triton_cache_dir=tmp_dir / ".triton_cache",
             timeout_s=timeout_s,
+            python_exe=cfg.python_exe,
         )
         if data is None:
             return BaselineResult(error=err_msg)
@@ -250,8 +293,13 @@ def benchmark_baselines(
         return BaselineResult(
             eager_ms=_opt_float(data.get("eager_ms")),
             compile_ms=_opt_float(data.get("compile_ms")),
+            custom_ms=_opt_float(data.get("custom_ms")),
+            custom_label=str(data.get("custom_label") or ""),
             error=str(data.get("error") or ""),
             compile_error=str(data.get("compile_error") or ""),
+            custom_error=str(data.get("custom_error") or ""),
+            eager_per_shape_ms=_float_map(data.get("eager_per_shape_ms")),
+            custom_per_shape_ms=_float_map(data.get("custom_per_shape_ms")),
         )
 
 
@@ -270,12 +318,28 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--warmup", type=int, default=10, help="Warmup iterations")
     parser.add_argument("--repeat", type=int, default=50, help="Timed iterations")
+    parser.add_argument(
+        "--python-exe",
+        type=Path,
+        default=None,
+        help="Optional target Python executable for worker execution",
+    )
+    parser.add_argument(
+        "--check-cuda-graph",
+        action="store_true",
+        help="Verify CUDA Graph capture and mutated-input replay",
+    )
     return parser.parse_args(argv)
 
 
 def _main(argv: Sequence[str] | None = None) -> int:
     ns = _parse_args(argv)
-    eval_cfg = EvalConfig(warmup=ns.warmup, repeat=ns.repeat)
+    eval_cfg = EvalConfig(
+        warmup=ns.warmup,
+        repeat=ns.repeat,
+        python_exe=ns.python_exe,
+        check_cuda_graph=ns.check_cuda_graph,
+    )
     if ns.kernel is None:
         base = benchmark_baselines(task_path=ns.task, config=eval_cfg)
         if not base.ok:
@@ -286,7 +350,14 @@ def _main(argv: Sequence[str] | None = None) -> int:
             if base.compile_ms is not None
             else f"unavailable ({base.compile_error})"
         )
-        print(f"Eager: {base.eager_ms:.3f} ms | torch.compile: {compile_str}")
+        custom_str = (
+            f" | {base.custom_label or 'custom'}: {base.custom_ms:.3f} ms"
+            if base.custom_ms is not None
+            else ""
+        )
+        print(
+            f"Eager: {base.eager_ms:.3f} ms | torch.compile: {compile_str}{custom_str}"
+        )
         return 0
 
     code = ns.kernel.read_text(encoding="utf-8")

@@ -28,3 +28,8 @@ logs/
 outputs/
 runs/
 benchmark/
+
+# Local target deployments (models, venvs, runtime logs)
+targets/**/.venv/
+targets/**/models/
+targets/**/.runtime/

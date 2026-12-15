@@ -151,6 +151,11 @@ def render_summary(result: AgentResult, console: Console | None = None) -> None:
     if eager_ms is not None:
         add_row("PyTorch Eager", eager_ms)
     add_row("torch.compile", compile_ms)
+    if result.baseline.custom_ms is not None:
+        add_row(
+            result.baseline.custom_label or "Custom Baseline",
+            result.baseline.custom_ms,
+        )
     if result.initial_triton_ms is not None:
         label = (
             "Triton (Phase 1)" if result.synthesis is not None else "Triton (Initial)"

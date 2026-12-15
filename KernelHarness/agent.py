@@ -99,6 +99,12 @@ class AgentResult:
             return self.baseline.compile_ms / self.best_ms
         return None
 
+    @property
+    def speedup_vs_custom(self) -> float | None:
+        if self.baseline.custom_ms and self.best_ms and self.best_ms > 0:
+            return self.baseline.custom_ms / self.best_ms
+        return None
+
     def to_trace_dict(self) -> dict[str, object]:
         """Serialize run metadata, phase logs, and speedups for `trace.json`."""
         synth_dict = (
@@ -144,6 +150,7 @@ class AgentResult:
                 "best_ms": self.best_ms,
                 "speedup_vs_eager": self.speedup_vs_eager,
                 "speedup_vs_compile": self.speedup_vs_compile,
+                "speedup_vs_custom": self.speedup_vs_custom,
                 "llm_usage": asdict(self.llm_usage),
             },
         }
@@ -269,7 +276,15 @@ def run_agent(
         if baseline.compile_ms is not None
         else "unavailable"
     )
-    emit(f"[baseline] Eager={baseline.eager_ms:.3f} ms | torch.compile={compile_str}")
+    custom_str = (
+        f" | {baseline.custom_label or 'custom'}={baseline.custom_ms:.3f} ms"
+        if baseline.custom_ms is not None
+        else ""
+    )
+    emit(
+        f"[baseline] Eager={baseline.eager_ms:.3f} ms "
+        f"| torch.compile={compile_str}{custom_str}"
+    )
     checkpoint()
 
     # Stage 1: Phase 1 synthesis (or load user-provided initial kernel)
@@ -332,7 +347,7 @@ def run_agent(
         task_path=task_file,
         initial_code=initial_code,
         initial_ms=initial_ms,
-        baseline_ms=baseline.eager_ms,
+        baseline_ms=baseline.reference_ms,
         llm=llm,
         gpu_profile=profile,
         config=cfg.optimization,

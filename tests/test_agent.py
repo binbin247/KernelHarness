@@ -547,3 +547,51 @@ def test_run_kernelbench_resume_and_incomplete_trace_handling(
         encoding="utf-8",
     )
     assert kb.is_completed_trace(legacy_done)
+
+
+def test_run_agent_uses_custom_baseline_as_reference_and_renders_row(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    task_file = tmp_path / "vllm_op.py"
+    task_file.write_text("pass\n", encoding="utf-8")
+
+    monkeypatch.setattr(
+        agent,
+        "benchmark_baselines",
+        lambda **_kw: BaselineResult(
+            eager_ms=10.0,
+            compile_ms=6.0,
+            custom_ms=4.0,
+            custom_label="vLLM",
+        ),
+    )
+    seen: dict[str, object] = {}
+
+    def fake_synth(**_kw: object) -> SynthesisResult:
+        ev = EvaluationResult(passed=True, stage="passed", median_ms=3.0)
+        return SynthesisResult(
+            passed=True,
+            code=INIT_CODE,
+            eval_result=ev,
+            attempts=(AttemptRecord(attempt=0, code=INIT_CODE, eval_result=ev),),
+        )
+
+    def fake_opt(**kw: object) -> OptimizationResult:
+        seen.update(kw)
+        return _fake_opt_result(best_ms=2.0)
+
+    monkeypatch.setattr(agent, "synthesize_kernel", fake_synth)
+    monkeypatch.setattr(agent, "optimize_kernel", fake_opt)
+
+    res = run_agent(
+        task_path=task_file,
+        llm=FakeLlm(),  # type: ignore[arg-type]
+        gpu_profile=_fake_gpu(),
+    )
+    assert seen["baseline_ms"] == pytest.approx(4.0)
+    assert res.speedup_vs_custom == pytest.approx(2.0)
+    assert res.to_trace_dict()["summary"]["speedup_vs_custom"] == pytest.approx(2.0)
+
+    buf = io.StringIO()
+    cli.render_summary(res, console=Console(file=buf, force_terminal=False))
+    assert "vLLM" in buf.getvalue()
