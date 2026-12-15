@@ -29,6 +29,7 @@ class EvalConfig:
     rtol: float | None = None
     python_exe: Path | None = None
     check_cuda_graph: bool = False
+    skip_compile_baseline: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -279,6 +280,8 @@ def benchmark_baselines(
             "--repeat",
             str(cfg.repeat),
         ]
+        if cfg.skip_compile_baseline:
+            worker_args.append("--skip-compile")
         data, _err_stage, err_msg = _run_worker(
             worker_args,
             result_path=result_path,

@@ -525,8 +525,9 @@ def run_baseline(
     seed: int,
     warmup: int,
     repeat: int,
+    skip_compile: bool = False,
 ) -> dict[str, object]:
-    """Measure PyTorch Eager, torch.compile, and optional custom baseline latencies."""
+    """Measure PyTorch Eager, optional custom baseline, and torch.compile latencies."""
     import torch
 
     try:
@@ -541,14 +542,6 @@ def run_baseline(
     except Exception:
         return {"eager_ms": None, "compile_ms": None, "error": traceback.format_exc()}
 
-    compile_ms: float | None = None
-    compile_error = ""
-    try:
-        compiled = torch.compile(ref_model)
-        compile_ms, _ = _benchmark_cases(compiled, cases, warmup=warmup, repeat=repeat)
-    except Exception as exc:
-        compile_error = str(exc)
-
     custom_ms: float | None = None
     custom_label = ""
     custom_error = ""
@@ -562,6 +555,18 @@ def run_baseline(
             )
     except Exception as exc:
         custom_error = str(exc)
+
+    compile_ms: float | None = None
+    compile_error = ""
+    do_skip = skip_compile or bool(getattr(task_mod, "SKIP_COMPILE_BASELINE", False))
+    if not do_skip:
+        try:
+            compiled = torch.compile(ref_model)
+            compile_ms, _ = _benchmark_cases(
+                compiled, cases, warmup=warmup, repeat=repeat
+            )
+        except Exception as exc:
+            compile_error = str(exc)
 
     return {
         "eager_ms": eager_ms,
@@ -609,6 +614,11 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Verify CUDA Graph capture and mutated-input replay",
     )
+    parser.add_argument(
+        "--skip-compile",
+        action="store_true",
+        help="Skip torch.compile baseline measurement",
+    )
     return parser.parse_args(argv)
 
 
@@ -636,6 +646,7 @@ def _main(argv: Sequence[str] | None = None) -> int:
             seed=seeds[0] if seeds else 0,
             warmup=ns.warmup,
             repeat=ns.repeat,
+            skip_compile=ns.skip_compile,
         )
 
     ns.result_json.write_text(json.dumps(payload, indent=2), encoding="utf-8")
