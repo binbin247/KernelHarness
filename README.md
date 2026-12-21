@@ -33,11 +33,15 @@ Comparing the initial correct Triton kernel from Phase 1 against the final kerne
 
 ## How It Works
 
-1. **Task & Baselines**: Benchmarks PyTorch Eager and `torch.compile` on the target workload (`shape`, `dtype`) in isolated GPU subprocesses with dynamic `3× L2` cache flushing and CUDA Events.
-2. **Synthesis & Repair (`synthesizer.py`)**: Prompts the LLM to generate a pure-Triton `ModelNew(nn.Module)`, enforces AST anti-cheat and multi-seed numerical checks, and runs error-driven repair on failure.
-3. **Performance Optimization (`optimizer.py`)**: Profiles the current best kernel with NVTX-scoped Nsight Compute (`ncu`) across 18 hardware metrics and SOL Roofline analysis, diagnoses bottlenecks, rewrites the kernel, accepts strictly faster candidates (`>= 1%` speedup by default), and records Reflexion lessons on rejected attempts.
+- **Stage 0 — Input & Baseline**: Loads the task logic (`shape`, `dtype`) and GPU architecture profile, and benchmarks PyTorch Eager and `torch.compile` in isolated GPU subprocesses with dynamic `3× L2` cache flushing and CUDA Events. Passing `--init-kernel` skips Stage 1, verifying and timing the provided kernel directly as the optimization starting point.
+- **Stage 1 — Synthesis & Repair (`synthesizer.py`)**: Prompts the LLM to generate a pure-Triton `ModelNew(nn.Module)`, enforces AST anti-cheat and multi-seed numerical checks, and runs error-feedback repair on failure.
+- **Stage 2 — Iterative Optimization via Profiling Feedback (`optimizer.py`)**: Profiles the current best kernel with NVTX-scoped Nsight Compute (`ncu`) across 18 hardware metrics and dominant-kernel SOL Roofline classification, diagnoses bottlenecks, generates an optimized rewrite, and evaluates it—accepting strictly faster candidates (`>= 1%` speedup by default) and re-profiling the new best, or rejecting and logging Reflexion lessons until patience or the Roofline ceiling is reached.
 
-Each run archives `best_kernel.py`, `trace.json`, `run.log`, and per-round artifacts under `runs/<task>_<timestamp>/`.
+Each run archives `best_kernel.py`, `trace.json`, `run.log`, and per-round profiling artifacts under `runs/<task>_<timestamp>/`.
+
+<p align="center">
+  <img src="images/detail/KH_detail_en.png" alt="KernelHarness Detailed Workflow" width="680" />
+</p>
 
 ## Setup
 

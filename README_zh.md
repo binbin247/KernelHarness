@@ -33,11 +33,15 @@
 
 ## 工作流程
 
-1. **任务与基线**：在独立 GPU 子进程中对目标工作负载（`shape`、`dtype`）测量 PyTorch Eager 与 `torch.compile` 基线延迟，计时采用动态 `3× L2` 缓存冲刷与 CUDA Events。
-2. **合成与修复（`synthesizer.py`）**：由 LLM 生成纯 Triton 实现的 `ModelNew(nn.Module)`，执行 AST 防作弊校验与多种子数值对齐验证，失败时依据错误反馈迭代修复。
-3. **性能优化（`optimizer.py`）**：通过 NVTX 限定范围调用 Nsight Compute（`ncu`）采集 18 项硬件指标与 SOL Roofline 数据，诊断计算/访存瓶颈并改写内核；仅当正确且提速达标（默认 `>= 1%`）时更新最佳内核，否则保留最佳版本并记录 Reflexion 经验。
+- **阶段 0 — 输入与基线**：加载算子任务（`shape`、`dtype`）与目标 GPU 硬件画像，并在独立 GPU 子进程中采用动态 `3× L2` 缓存冲刷与 CUDA Events 测量 PyTorch Eager 和 `torch.compile` 基线延迟；若通过 `--init-kernel` 提供已有实现，则跳过阶段 1，先校验并测得初始延迟作为优化起点。
+- **阶段 1 — 合成与修复（`synthesizer.py`）**：由 LLM 生成纯 Triton 实现的 `ModelNew(nn.Module)`，执行 AST 防作弊校验与多种子数值精度验证，失败时依据错误反馈迭代修复。
+- **阶段 2 — Profiling 反馈迭代优化（`optimizer.py`）**：在 NVTX 范围内调用 Nsight Compute（`ncu`）采集 18 项硬件指标，按主导核函数的 SOL 识别访存/计算/利用率瓶颈并由 LLM 提出改写方案；若结果正确且提速达标（默认 `>= 1%`），则更新最优内核并重新 Profiling，否则拒绝候选并总结 Reflexion 经验，直至连续无提升或逼近理论性能极限。
 
-每次运行会在 `runs/<task>_<timestamp>/` 下归档 `best_kernel.py`、`trace.json`、`run.log` 及各轮优化产物。
+每次运行会在 `runs/<task>_<timestamp>/` 下归档 `best_kernel.py`、`trace.json`、`run.log` 及每轮 Profiling 结果。
+
+<p align="center">
+  <img src="images/detail/KH_detail_zh.png" alt="KernelHarness 详细工作流程" width="680" />
+</p>
 
 ## 环境安装
 
