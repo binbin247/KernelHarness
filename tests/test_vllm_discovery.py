@@ -8,10 +8,12 @@ from pathlib import Path
 
 import pytest
 
+from KernelHarness.vllm_loop import profiler as vllm_profiler
 from KernelHarness.vllm_loop.e2e import (
     E2EResult,
     PromptOutput,
     StageTiming,
+    TargetSpec,
     build_target_env,
     load_target_spec,
 )
@@ -173,3 +175,95 @@ def test_e2e_result_roundtrip() -> None:
     )
     rt = E2EResult.from_dict(res.to_dict())
     assert rt == res
+
+
+def test_profiler_cli_argparse_and_main(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    ns = vllm_profiler._parse_args(["--target", "t.py", "--out", "out_dir"])
+    assert ns.target == Path("t.py")
+    assert ns.out == Path("out_dir")
+    assert ns.vllm_python is None
+    assert ns.nsys_bin is None
+    assert ns.timeout_s == 900.0
+    assert ns.skip_trace is False
+
+    target = tmp_path / "target.py"
+    py_exe = tmp_path / "python"
+    out_dir = tmp_path / "disc"
+    spec = TargetSpec(name="demo", target_path=target, vllm_python=py_exe)
+    calls: list[dict[str, object]] = []
+
+    loaded: list[tuple[Path, Path | None]] = []
+
+    def _fake_load(t: Path, py: Path | None) -> TargetSpec:
+        loaded.append((t, py))
+        return spec
+
+    monkeypatch.setattr(vllm_profiler, "load_target_spec", _fake_load)
+
+    def _fake_ok(s: TargetSpec, **kwargs: object) -> DiscoveryReport:
+        calls.append({"spec": s, **kwargs})
+        return DiscoveryReport(
+            target_name=s.name,
+            target_path=str(s.target_path),
+            vllm_python=str(s.vllm_python),
+            nsys=vllm_profiler.NsysReport(
+                total_gpu_ms=10.0,
+                total_kernel_calls=2,
+                category_ms={"triton": 10.0},
+                kernels=(),
+                stage_totals_ms={},
+                stage_kernels={},
+                chains=(),
+            ),
+            trace_error="minor trace warn",
+        )
+
+    monkeypatch.setattr(vllm_profiler, "run_discovery", _fake_ok)
+    rc = vllm_profiler.main(
+        [
+            "--target",
+            str(target),
+            "--vllm-python",
+            str(py_exe),
+            "--out",
+            str(out_dir),
+            "--nsys-bin",
+            "/opt/nsys",
+            "--timeout-s",
+            "120",
+            "--skip-trace",
+        ]
+    )
+    assert rc == 0
+    assert loaded == [(target, py_exe)]
+    assert calls == [
+        {
+            "spec": spec,
+            "output_dir": out_dir,
+            "nsys_bin": "/opt/nsys",
+            "timeout_s": 120.0,
+            "run_trace": False,
+        }
+    ]
+    captured = capsys.readouterr()
+    assert "# vLLM Discovery Report" in captured.out
+    assert "trace warning: minor trace warn" in captured.err
+
+    monkeypatch.setattr(
+        vllm_profiler,
+        "run_discovery",
+        lambda s, **_kw: DiscoveryReport(
+            target_name=s.name,
+            target_path=str(s.target_path),
+            vllm_python=str(s.vllm_python),
+            nsys=None,
+            nsys_error="nsys missing",
+        ),
+    )
+    rc_fail = vllm_profiler.main(["--target", str(target), "--out", str(out_dir)])
+    assert rc_fail == 1
+    assert "nsys error: nsys missing" in capsys.readouterr().err

@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import argparse
 import contextlib
 import json
 import sqlite3
+import sys
 import tempfile
 from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
@@ -16,6 +18,7 @@ from KernelHarness.profiling.profiler import find_cuda_tool
 from KernelHarness.vllm_loop.e2e import (
     TargetSpec,
     build_target_env,
+    load_target_spec,
     write_general_plugin_dist_info,
 )
 
@@ -838,3 +841,53 @@ def run_discovery(
         format_discovery_markdown(report), encoding="utf-8"
     )
     return report
+
+
+def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(
+        prog="KernelHarness.vllm_loop.profiler",
+        description="Run dual-track vLLM hotspot discovery (nsys + FX/shapes).",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+    p.add_argument(
+        "--target", type=Path, required=True, help="Offline vLLM target script"
+    )
+    p.add_argument(
+        "--vllm-python", type=Path, default=None, help="Target vLLM Python executable"
+    )
+    p.add_argument(
+        "--out", type=Path, required=True, help="Output directory for discovery files"
+    )
+    p.add_argument("--nsys-bin", default=None, help="Explicit path to the nsys binary")
+    p.add_argument(
+        "--timeout-s", type=float, default=900.0, help="Per-track timeout in seconds"
+    )
+    p.add_argument(
+        "--skip-trace",
+        action="store_true",
+        help="Run nsys track only and skip FX/inventory/shape trace",
+    )
+    return p.parse_args(argv)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    ns = _parse_args(argv)
+    spec = load_target_spec(ns.target, ns.vllm_python)
+    report = run_discovery(
+        spec,
+        output_dir=ns.out,
+        nsys_bin=ns.nsys_bin,
+        timeout_s=ns.timeout_s,
+        run_trace=not ns.skip_trace,
+    )
+    print(format_discovery_markdown(report))
+    if not report.ok:
+        print(f"nsys error: {report.nsys_error}", file=sys.stderr)
+        return 1
+    if report.trace_error:
+        print(f"trace warning: {report.trace_error}", file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
