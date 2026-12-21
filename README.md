@@ -1,28 +1,43 @@
 # KernelHarness
 
-A clean, readable, pure-Triton prototype distilling the core workflow of `meta-pytorch/KernelAgent`:
+English | [简体中文](README_zh.md)
 
-1. **Baseline**: Measure PyTorch Eager and `torch.compile` latency with dynamic L2 cache flushing (`3× L2`).
-2. **Phase 1 (`synthesizer.py`)**: Synthesize a pure-Triton `ModelNew(nn.Module)` from a KernelBench-format PyTorch task, with AST anti-cheat checks, multi-seed correctness verification, and iterative error-driven repair.
-3. **Phase 2 (`optimizer.py`)**: Profile with Nsight Compute (`ncu`) via NVTX range scoping, diagnose bottlenecks across 18 hardware metrics + SOL Roofline, propose targeted optimizations, accept strictly faster kernels, and accumulate Reflexions on rollbacks.
+**KernelHarness** is an LLM-driven framework for automatic pure-Triton GPU kernel synthesis and closed-loop performance optimization. Given either a PyTorch reference implementation or an under-optimized initial kernel, KernelHarness automatically generates or validates Triton code and iteratively optimizes it using NVIDIA Nsight Compute (`ncu`) profiling and Roofline feedback to produce a high-performance Triton kernel. The resulting kernel can be seamlessly integrated into serving and inference frameworks (e.g., PyTorch, vLLM, SGLang, TEI) via custom op/plugin registration (such as `torch.library` or vLLM plugins) or Triton AOT compilation.
 
-## Project Structure
+![KernelHarness Architecture](images/abstract/KernelHarness-Profiling-Whiteboard-en.png)
 
-```text
-KernelHarness/
-├── gpu_specs.py        # Dynamic CUDA device probing + architecture Playbooks (sm_89/sm_90/...)
-├── llm.py              # Streaming OpenAI-compatible LLM client with token accounting & retries
-├── prompts/            # Jinja2 prompt templates (6 .j2 files) + structured output parsers
-├── evaluation/         # AST anti-cheat checker + isolated GPU correctness & L2-flushed benchmarker
-├── profiling/          # NVTX-scoped NCU profiler + 18-metric MetricSpec schema + Roofline analysis
-├── synthesizer.py      # Phase 1: PyTorch -> Triton synthesis & repair
-├── optimizer.py        # Phase 2: NCU-guided Roofline optimization loop
-├── agent.py            # End-to-end orchestrator (Baseline -> Phase 1 -> Phase 2 -> trace.json)
-├── cli.py              # Unified CLI with live run.log capture & Rich summary table
-└── __main__.py         # Enables `python -m KernelHarness`
-tasks/                  # KernelBench-compatible BF16 tasks (add_rmsnorm, matmul_gemm, gemm_epilogue)
-tests/                  # Offline unit tests + opt-in `@pytest.mark.gpu` smoke tests
-```
+## KernelBench Results
+
+Evaluated across all **200 tasks** of **KernelBench Level 1 & Level 2** on an **NVIDIA L40S (`sm_89`)** with `deepseek/deepseek-v4.1-flash` (`atol=1e-2`, `rtol=1e-2`, 3-seed correctness checks, AST anti-cheat validation, `3× L2` cache-flushed CUDA Event median latency over `warmup=10` / `repeat=50`, `max_repairs=5`, `max_rounds=5`, `patience=3`):
+
+| Split | Tasks | `fast_0` (Correct) | `fast_1` vs Eager | `fast_1` vs `torch.compile` | `fast_2` vs `torch.compile` | Geomean vs Eager | Geomean vs `torch.compile` | Median vs `torch.compile` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Level 1** (single-op) | 100 | **100.0%** (100/100) | 89.0% | 75.0% | 45.0% | **2.12×** | **1.96×** | 1.66× |
+| **Level 2** (fused multi-op) | 100 | **100.0%** (100/100) | 99.0% | 99.0% | 95.0% | **8.55×** | **5.96×** | 4.55× |
+| **Overall (L1 + L2)** | **200** | **100.0%** (200/200) | **94.0%** | **87.0%** | **70.0%** | **4.26×** | **3.42×** | **3.18×** |
+
+### Impact of Phase 2 NCU-Guided Optimization
+
+Comparing the initial correct Triton kernel from Phase 1 against the final kernel after Phase 2 Roofline profiling and iterative rewrites:
+
+| Stage | `fast_1` vs Eager | `fast_1` vs `torch.compile` | Geomean vs Eager | Geomean vs `torch.compile` |
+| --- | ---: | ---: | ---: | ---: |
+| Phase 1 (Synthesis & Repair) | 86.5% (173/200) | 78.0% (156/200) | 2.79× | 2.24× |
+| **+ Phase 2 (NCU Roofline Loop)** | **94.0% (188/200)** | **87.0% (174/200)** | **4.26×** | **3.42×** |
+
+- **High synthesis reliability**: 171/200 (**85.5%**) tasks pass AST and multi-seed numerical validation on the first try (1.17 attempts on average; **200/200** pass within 5 repair rounds).
+- **Consistent profiling-driven gains**: Phase 2 further accelerates **145/200 (72.5%)** tasks beyond the initial Triton kernel, delivering an additional **1.53×** geomean speedup (**1.24×** on Level 1, **1.87×** on Level 2), with 17 single-kernel tasks stopping early at the Roofline ceiling.
+- **Largest wins on fusion workloads**: On Level 2 multi-op chains, kernel fusion eliminates intermediate HBM round-trips, reaching **99.0%** `fast_1` and **5.96×** geomean speedup (**4.55×** median) over `torch.compile`.
+
+> `fast_0`: fraction of tasks passing AST and numerical correctness checks. `fast_1` / `fast_2`: fraction of correct tasks achieving `> 1.0×` / `> 2.0×` speedup over the baseline.
+
+## How It Works
+
+1. **Task & Baselines**: Benchmarks PyTorch Eager and `torch.compile` on the target workload (`shape`, `dtype`) in isolated GPU subprocesses with dynamic `3× L2` cache flushing and CUDA Events.
+2. **Synthesis & Repair (`synthesizer.py`)**: Prompts the LLM to generate a pure-Triton `ModelNew(nn.Module)`, enforces AST anti-cheat and multi-seed numerical checks, and runs error-driven repair on failure.
+3. **Performance Optimization (`optimizer.py`)**: Profiles the current best kernel with NVTX-scoped Nsight Compute (`ncu`) across 18 hardware metrics and SOL Roofline analysis, diagnoses bottlenecks, rewrites the kernel, accepts strictly faster candidates (`>= 1%` speedup by default), and records Reflexion lessons on rejected attempts.
+
+Each run archives `best_kernel.py`, `trace.json`, `run.log`, and per-round artifacts under `runs/<task>_<timestamp>/`.
 
 ## Setup
 
@@ -42,39 +57,78 @@ OPENAI_MODEL=deepseek/deepseek-v4.1-flash
 
 ## Quick Start
 
+### Single Task
+
 ```bash
-# Full end-to-end run (Baseline -> Phase 1 -> Phase 2, auto-archived to runs/<task>_<timestamp>/):
-CUDA_VISIBLE_DEVICES=7 .venv/bin/python -m KernelHarness   --task tasks/add_rmsnorm.py
+# Full end-to-end run (Baseline -> Phase 1 -> Phase 2)
+CUDA_VISIBLE_DEVICES=0 .venv/bin/python -m KernelHarness \
+  --task tasks/add_rmsnorm.py
 
-# Phase 1 only (skips Phase 2 optimization):
-CUDA_VISIBLE_DEVICES=7 .venv/bin/python -m KernelHarness   --task tasks/add_rmsnorm.py --max-rounds 0
+# Phase 1 only (skip Phase 2 optimization)
+CUDA_VISIBLE_DEVICES=0 .venv/bin/python -m KernelHarness \
+  --task tasks/add_rmsnorm.py --max-rounds 0
 
-# Optimize an existing Triton kernel directly (skips Phase 1):
-CUDA_VISIBLE_DEVICES=7 .venv/bin/python -m KernelHarness   --task tasks/add_rmsnorm.py   --init-kernel path/to/best.py
+# Optimize an existing Triton kernel directly (skip Phase 1)
+CUDA_VISIBLE_DEVICES=0 .venv/bin/python -m KernelHarness \
+  --task tasks/add_rmsnorm.py --init-kernel path/to/best_kernel.py
 
-# Dry run without writing any files (no run.log, trace.json, kernels, or NCU CSVs):
-CUDA_VISIBLE_DEVICES=7 .venv/bin/python -m KernelHarness   --task tasks/add_rmsnorm.py --no-save
+# Dry run without saving artifacts
+CUDA_VISIBLE_DEVICES=0 .venv/bin/python -m KernelHarness \
+  --task tasks/add_rmsnorm.py --no-save
+```
+
+### KernelBench Batch Evaluation
+
+```bash
+# Preview selected tasks without running
+.venv/bin/python scripts/run_kernelbench.py --level 1 --ids 1-10 --dry-run
+
+# Run all Level 1 & Level 2 tasks across multiple GPUs (resumable via trace.json)
+.venv/bin/python scripts/run_kernelbench.py \
+  --level all --gpus 0,1 --out runs/kernelbench
 ```
 
 ### Standalone Utility CLIs
 
 ```bash
-# Standalone NCU profiling (pass `--csv-path` to persist the raw CSV):
-CUDA_VISIBLE_DEVICES=7 .venv/bin/python -m KernelHarness.profiling.profiler   --task tasks/add_rmsnorm.py --kernel path/to/best.py --csv-path runs/ncu/profile.csv
+# Standalone NCU profiling
+CUDA_VISIBLE_DEVICES=0 .venv/bin/python -m KernelHarness.profiling.profiler \
+  --task tasks/add_rmsnorm.py --kernel path/to/best_kernel.py --csv-path runs/ncu/profile.csv
 
-# Standalone baseline or candidate evaluation:
-CUDA_VISIBLE_DEVICES=7 .venv/bin/python -m KernelHarness.evaluation.evaluator   --task tasks/add_rmsnorm.py
+# Standalone baseline or candidate evaluation
+CUDA_VISIBLE_DEVICES=0 .venv/bin/python -m KernelHarness.evaluation.evaluator \
+  --task tasks/add_rmsnorm.py
+```
+
+## Project Structure
+
+```text
+KernelHarness/
+├── KernelHarness/
+│   ├── agent.py          # End-to-end orchestrator (Baseline -> Phase 1 -> Phase 2 -> trace.json)
+│   ├── cli.py            # Unified CLI with live run.log capture & Rich summary table
+│   ├── gpu_specs.py      # Dynamic CUDA device probing + architecture playbooks (sm_89/sm_90/...)
+│   ├── llm.py            # Streaming OpenAI-compatible LLM client with token accounting & retries
+│   ├── synthesizer.py    # Phase 1: PyTorch -> Triton synthesis & repair loop
+│   ├── optimizer.py      # Phase 2: NCU-guided Roofline optimization loop
+│   ├── evaluation/       # AST anti-cheat checker + isolated GPU correctness & L2-flushed benchmarker
+│   ├── profiling/        # NVTX-scoped NCU profiler + 18-metric schema + Roofline analysis
+│   └── prompts/          # Jinja2 prompt templates (6 .j2 files) + structured output parsers
+├── scripts/              # KernelBench multi-GPU batch evaluation runner (run_kernelbench.py)
+├── tasks/                # Standalone operator tasks (add_rmsnorm, matmul_gemm, gemm_epilogue, Qwen3 QK-RMSNorm+RoPE)
+├── docs/                 # Workflow and design documentation
+└── tests/                # Offline unit tests + opt-in `@pytest.mark.gpu` smoke tests
 ```
 
 ## Testing & Linting
 
 ```bash
-# Offline unit tests (~0.5s, skips `@pytest.mark.gpu` by default):
+# Offline unit tests (~0.5s, skips `@pytest.mark.gpu` by default)
 .venv/bin/pytest -v
 
-# Opt-in live GPU / NCU smoke tests:
-CUDA_VISIBLE_DEVICES=7 .venv/bin/pytest -m gpu -v -s
+# Opt-in live GPU / NCU smoke tests
+CUDA_VISIBLE_DEVICES=0 .venv/bin/pytest -m gpu -v -s
 
-# Pre-commit checks (ruff check + ruff format):
+# Pre-commit checks (ruff check + ruff format + shellcheck)
 .venv/bin/pre-commit run
 ```
