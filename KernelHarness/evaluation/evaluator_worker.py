@@ -8,7 +8,7 @@ import json
 import statistics
 import sys
 import traceback
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 from types import ModuleType
 
@@ -275,6 +275,23 @@ def _benchmark_cases(
     return (weighted_ms, per_shape)
 
 
+def _iter_verify_cases(
+    task_mod: ModuleType, seeds: Sequence[int]
+) -> Iterator[tuple[str, list[object]]]:
+    """Yield `(label, inputs)` lazily across seeds, extra shapes, and bench cases."""
+    for seed in seeds:
+        _seed_all(seed)
+        yield (f"seed={seed}", list(task_mod.get_inputs()))
+    base_seed = seeds[0] if seeds else 0
+    if callable(extra_getter := getattr(task_mod, "get_test_inputs", None)):
+        _seed_all(base_seed)
+        for idx, extra in enumerate(extra_getter()):
+            yield (f"shape[{idx}]", list(extra))
+    if callable(getattr(task_mod, "get_benchmark_cases", None)):
+        for name, _w, inputs in _collect_benchmark_cases(task_mod, seed=base_seed):
+            yield (f"bench[{name}]", inputs)
+
+
 def _verify_correctness(
     task_mod: ModuleType,
     ref_model: Callable[..., object],
@@ -284,63 +301,21 @@ def _verify_correctness(
     atol: float | None,
     rtol: float | None,
 ) -> tuple[dict[str, object] | None, float, float]:
-    """Run both models across seeds and optional extra shapes, releasing VRAM promptly.
-
-    Returns `(failure_payload, max_abs_diff, max_rel_diff)`.
-    """
+    """Run both models across seeds and optional extra shapes."""
     worst_abs, worst_rel = 0.0, 0.0
-
-    for seed in seeds:
-        _seed_all(seed)
-        raw_inputs = list(task_mod.get_inputs())
+    for label, raw_inputs in _iter_verify_cases(task_mod, seeds):
         failure, worst_abs, worst_rel = _verify_case(
             ref_model,
             cand_model,
             raw_inputs,
-            label=f"seed={seed}",
+            label=label,
             atol=atol,
             rtol=rtol,
             worst_abs=worst_abs,
             worst_rel=worst_rel,
         )
-        del raw_inputs
         if failure is not None:
             return (failure, worst_abs, worst_rel)
-
-    base_seed = seeds[0] if seeds else 0
-    if callable(extra_getter := getattr(task_mod, "get_test_inputs", None)):
-        _seed_all(base_seed)
-        for idx, extra_case in enumerate(extra_getter()):
-            failure, worst_abs, worst_rel = _verify_case(
-                ref_model,
-                cand_model,
-                list(extra_case),
-                label=f"shape[{idx}]",
-                atol=atol,
-                rtol=rtol,
-                worst_abs=worst_abs,
-                worst_rel=worst_rel,
-            )
-            if failure is not None:
-                return (failure, worst_abs, worst_rel)
-
-    if callable(getattr(task_mod, "get_benchmark_cases", None)):
-        for name, _weight, bench_inputs in _collect_benchmark_cases(
-            task_mod, seed=base_seed
-        ):
-            failure, worst_abs, worst_rel = _verify_case(
-                ref_model,
-                cand_model,
-                bench_inputs,
-                label=f"bench[{name}]",
-                atol=atol,
-                rtol=rtol,
-                worst_abs=worst_abs,
-                worst_rel=worst_rel,
-            )
-            if failure is not None:
-                return (failure, worst_abs, worst_rel)
-
     return (None, worst_abs, worst_rel)
 
 
@@ -536,9 +511,7 @@ def run_baseline(
         init_inputs = list(task_mod.get_init_inputs())
         ref_model = task_mod.Model(*init_inputs).to("cuda").eval()
         cases = _collect_benchmark_cases(task_mod, seed=seed)
-        eager_ms, eager_per_shape = _benchmark_cases(
-            ref_model, cases, warmup=warmup, repeat=repeat
-        )
+        eager_ms, _ = _benchmark_cases(ref_model, cases, warmup=warmup, repeat=repeat)
     except Exception:
         return {"eager_ms": None, "compile_ms": None, "error": traceback.format_exc()}
 
@@ -576,7 +549,6 @@ def run_baseline(
         "error": "",
         "compile_error": compile_error,
         "custom_error": custom_error,
-        "eager_per_shape_ms": eager_per_shape,
         "custom_per_shape_ms": custom_per_shape,
     }
 

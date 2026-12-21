@@ -15,6 +15,14 @@ from KernelHarness.gpu_specs import build_gpu_profile
 from KernelHarness.llm import LlmResponse, LlmUsage
 from KernelHarness.synthesizer import AttemptRecord, SynthesisResult
 from KernelHarness.vllm_loop import loop
+from KernelHarness.vllm_loop.e2e import (
+    E2EResult,
+    PromptOutput,
+    StageTiming,
+    TargetSpec,
+    VerifyConfig,
+    verify_e2e_result,
+)
 from KernelHarness.vllm_loop.extractor import (
     ExtractionResult,
     compute_stage_weights,
@@ -38,13 +46,6 @@ from KernelHarness.vllm_loop.selector import (
     select_hotspots,
     summarize_fx_chains,
 )
-from KernelHarness.vllm_loop.target import (
-    E2EResult,
-    PromptOutput,
-    StageTiming,
-    TargetSpec,
-)
-from KernelHarness.vllm_loop.verifier import VerifyConfig, verify_e2e_result
 
 SAMPLE_TRITON = """\
 import triton

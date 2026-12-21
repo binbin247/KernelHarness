@@ -156,8 +156,9 @@ class AgentResult:
         }
 
 
-def _atomic_write_text(path: Path, text: str) -> None:
+def atomic_write_text(path: Path, text: str) -> None:
     """Atomically replace `path` via a sibling temporary file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(
         prefix=f".{path.name}.", suffix=".tmp", dir=path.parent
     )
@@ -175,8 +176,8 @@ def _write_artifacts(run_dir: Path | None, result: AgentResult) -> None:
     if run_dir is None:
         return
     if result.ok:
-        _atomic_write_text(run_dir / "best_kernel.py", result.best_code.rstrip() + "\n")
-    _atomic_write_text(
+        atomic_write_text(run_dir / "best_kernel.py", result.best_code.rstrip() + "\n")
+    atomic_write_text(
         run_dir / "trace.json",
         json.dumps(result.to_trace_dict(), indent=2, ensure_ascii=False) + "\n",
     )

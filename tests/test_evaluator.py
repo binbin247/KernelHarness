@@ -547,7 +547,6 @@ def test_evaluate_and_baseline_forward_python_exe_and_custom_fields(
                         "compile_ms": 1.5,
                         "custom_ms": 0.9,
                         "custom_label": "vLLM",
-                        "eager_per_shape_ms": {"decode": 0.5, "prefill": 3.5},
                         "custom_per_shape_ms": {"decode": 0.2, "prefill": 1.6},
                     }
                 ),

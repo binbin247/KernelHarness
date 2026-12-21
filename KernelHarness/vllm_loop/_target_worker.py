@@ -4,17 +4,21 @@ from __future__ import annotations
 
 import argparse
 import gc
-import importlib.util
 import inspect
 import json
 import os
 import statistics
-import sys
 import time
 import traceback
 from collections.abc import Sequence
 from pathlib import Path
-from types import ModuleType
+
+from KernelHarness.evaluation.evaluator_worker import (
+    _build_custom_baseline,
+    _seed_all,
+    _verify_correctness,
+    load_module,
+)
 
 _SCALAR_ATTRS = (
     "hidden_size",
@@ -38,38 +42,24 @@ _SCALAR_ATTRS = (
 )
 
 
-def _load_target(path: Path) -> ModuleType:
-    spec = importlib.util.spec_from_file_location("_kh_vllm_target", path)
-    if spec is None or spec.loader is None:
-        raise ImportError(f"Failed to load target script: {path}")
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules["_kh_vllm_target"] = mod
-    spec.loader.exec_module(mod)
-    return mod
-
-
 def _extract_prompt_outputs(
     outputs: Sequence[object], *, stage: str, max_logprob_steps: int = 24
 ) -> list[dict[str, object]]:
     records: list[dict[str, object]] = []
     for idx, req_out in enumerate(outputs):
         comp = req_out.outputs[0]  # type: ignore[attr-defined]
-        token_ids = [int(t) for t in comp.token_ids]
-        step_lps: list[dict[str, float]] = []
-        raw_lps = comp.logprobs or []
-        for lp_dict in raw_lps[:max_logprob_steps]:
-            if not lp_dict:
-                step_lps.append({})
-                continue
-            step_lps.append(
-                {str(int(tok)): float(info.logprob) for tok, info in lp_dict.items()}
-            )
+        step_lps = [
+            {str(int(tok)): float(info.logprob) for tok, info in lp.items()}
+            if lp
+            else {}
+            for lp in (comp.logprobs or [])[:max_logprob_steps]
+        ]
         records.append(
             {
                 "stage": stage,
                 "prompt_idx": idx,
                 "prompt_len": len(getattr(req_out, "prompt_token_ids", []) or []),
-                "token_ids": token_ids,
+                "token_ids": [int(t) for t in comp.token_ids],
                 "top_logprobs": step_lps,
             }
         )
@@ -95,25 +85,26 @@ def _timed_stage(
         t0 = time.perf_counter()
         last_outputs = list(llm.generate(prompts, sampling_params, use_tqdm=False))  # type: ignore[attr-defined]
         torch.cuda.synchronize()
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        runs_ms.append((time.perf_counter() - t0) * 1000.0)
         torch.cuda.nvtx.range_pop()
-        runs_ms.append(elapsed_ms)
 
-    if count_prompt_tokens:
-        total_tokens = sum(
-            len(getattr(o, "prompt_token_ids", []) or []) for o in last_outputs
-        )
-    else:
-        total_tokens = sum(len(o.outputs[0].token_ids) for o in last_outputs)  # type: ignore[attr-defined]
+    total_tokens = (
+        sum(len(getattr(o, "prompt_token_ids", []) or []) for o in last_outputs)
+        if count_prompt_tokens
+        else sum(len(o.outputs[0].token_ids) for o in last_outputs)  # type: ignore[attr-defined]
+    )
     median_ms = float(statistics.median(runs_ms))
-    tok_per_s = (total_tokens / (median_ms / 1000.0)) if median_ms > 0 else 0.0
-    timing = {
-        "median_ms": median_ms,
-        "runs_ms": runs_ms,
-        "total_tokens": int(total_tokens),
-        "tok_per_s": tok_per_s,
-    }
-    return (timing, last_outputs)
+    return (
+        {
+            "median_ms": median_ms,
+            "runs_ms": runs_ms,
+            "total_tokens": int(total_tokens),
+            "tok_per_s": (total_tokens / (median_ms / 1000.0))
+            if median_ms > 0
+            else 0.0,
+        },
+        last_outputs,
+    )
 
 
 def _read_plugin_status() -> tuple[bool, dict[str, object]]:
@@ -128,8 +119,7 @@ def _read_plugin_status() -> tuple[bool, dict[str, object]]:
     try:
         from vllm.model_executor import custom_op
 
-        oot = sorted(custom_op.op_registry_oot.keys())
-        if oot:
+        if oot := sorted(custom_op.op_registry_oot.keys()):
             return (True, {"oot_ops": oot})
     except Exception:
         pass
@@ -146,11 +136,10 @@ def _run_e2e(
     import torch
     from vllm import LLM, SamplingParams
 
-    t_start = time.perf_counter()
-    mod = _load_target(target_path)
+    t0 = time.perf_counter()
+    mod = load_module(target_path, "_kh_vllm_target")
     llm_kwargs = dict(mod.LLM_KWARGS)
     llm = LLM(**llm_kwargs)
-
     try:
         prefill_prompts = list(mod.get_prefill_prompts())
         decode_prompts = list(mod.get_decode_prompts())
@@ -158,8 +147,7 @@ def _run_e2e(
         d1_sp = SamplingParams(**dict(mod.get_sampling_params("decode_b1")))
         d4_sp = SamplingParams(**dict(mod.get_sampling_params("decode_b4")))
 
-        # Warmup BOTH prefill (large T) and decode (small T) outside measurement window
-        # so multi-branch Triton kernels JIT-compile every specialization before timing.
+        # Warm up both prefill (large T) and decode (small T) before timing.
         _ = llm.generate(
             prefill_prompts[-1:],
             SamplingParams(temperature=0.0, max_tokens=1, ignore_eos=True),
@@ -173,7 +161,6 @@ def _run_e2e(
         torch.cuda.synchronize()
 
         if nvtx_window:
-            torch.cuda.synchronize()
             torch.cuda.cudart().cudaProfilerStart()
             torch.cuda.nvtx.range_push("kh_vllm_measure")
         try:
@@ -207,24 +194,22 @@ def _run_e2e(
                 torch.cuda.nvtx.range_pop()
                 torch.cuda.cudart().cudaProfilerStop()
 
-        outputs = [
-            *_extract_prompt_outputs(pf_out, stage="prefill"),
-            *_extract_prompt_outputs(d1_out, stage="decode_b1"),
-            *_extract_prompt_outputs(d4_out, stage="decode_b4"),
-        ]
         plugin_loaded, plugin_manifest = _read_plugin_status()
-        cudagraph_enabled = not bool(llm_kwargs.get("enforce_eager", False))
         return {
             "ok": True,
             "error": "",
             "prefill": pf_timing,
             "decode_b1": d1_timing,
             "decode_b4": d4_timing,
-            "outputs": outputs,
+            "outputs": [
+                *_extract_prompt_outputs(pf_out, stage="prefill"),
+                *_extract_prompt_outputs(d1_out, stage="decode_b1"),
+                *_extract_prompt_outputs(d4_out, stage="decode_b4"),
+            ],
             "plugin_loaded": plugin_loaded,
             "plugin_manifest": plugin_manifest,
-            "cudagraph_enabled": cudagraph_enabled,
-            "wall_s": round(time.perf_counter() - t_start, 2),
+            "cudagraph_enabled": not bool(llm_kwargs.get("enforce_eager", False)),
+            "wall_s": round(time.perf_counter() - t0, 2),
         }
     finally:
         del llm
@@ -237,23 +222,9 @@ def _module_source_info(cls: type) -> tuple[str, int | None, bool]:
     try:
         src_file = inspect.getsourcefile(cls) or ""
         lines, lineno = inspect.getsourcelines(cls)
-        uses_triton = any("triton" in ln.lower() for ln in lines)
-        return (src_file, int(lineno), uses_triton)
+        return (src_file, int(lineno), any("triton" in ln.lower() for ln in lines))
     except (OSError, TypeError):
         return ("", None, False)
-
-
-def _tensor_desc(obj: object) -> dict[str, object] | None:
-    import torch
-
-    if torch.is_tensor(obj):
-        return {
-            "shape": list(obj.shape),
-            "dtype": str(obj.dtype).replace("torch.", ""),
-            "stride": list(obj.stride()),
-            "contiguous": bool(obj.is_contiguous()),
-        }
-    return None
 
 
 def _run_trace(target_path: Path, *, discovery_dir: Path) -> dict[str, object]:
@@ -262,56 +233,47 @@ def _run_trace(target_path: Path, *, discovery_dir: Path) -> dict[str, object]:
     from vllm.model_executor.custom_op import CustomOp, PluggableLayer
 
     discovery_dir.mkdir(parents=True, exist_ok=True)
-    mod = _load_target(target_path)
-    llm_kwargs = dict(mod.LLM_KWARGS)
-    llm = LLM(**llm_kwargs)
+    mod = load_module(target_path, "_kh_vllm_target")
+    llm = LLM(**dict(mod.LLM_KWARGS))
 
     shape_log: dict[str, list[dict[str, object]]] = {}
-    inventory_out: dict[str, dict[str, object]] = {}
-    hook_handles: list[object] = []
+    inventory: dict[str, dict[str, object]] = {}
+    handles: list[object] = []
 
-    def _inspect_and_hook(model: object) -> dict[str, object]:
+    def _inspect_and_hook(model: object) -> None:
         for name, sub in model.named_modules():  # type: ignore[attr-defined]
             cls = type(sub)
-            cls_name = cls.__name__
-            is_custom_op = isinstance(sub, CustomOp)
-            is_pluggable = isinstance(sub, PluggableLayer)
-            is_leaf = len(list(sub.children())) == 0
-            if not (is_custom_op or is_pluggable or is_leaf):
+            is_custom = isinstance(sub, CustomOp)
+            is_plug = isinstance(sub, PluggableLayer)
+            if not (is_custom or is_plug or len(list(sub.children())) == 0):
                 continue
-
             params = {
-                pname: {
+                pn: {
                     "shape": list(p.shape),
                     "dtype": str(p.dtype).replace("torch.", ""),
                 }
-                for pname, p in sub.named_parameters(recurse=False)
+                for pn, p in sub.named_parameters(recurse=False)
             }
             attrs = {
-                k: getattr(sub, k)
+                k: v
                 for k in _SCALAR_ATTRS
-                if hasattr(sub, k)
-                and isinstance(getattr(sub, k), (int, float, bool, str))
+                if isinstance((v := getattr(sub, k, None)), (int, float, bool, str))
             }
-            sig_key = (
-                f"{cls_name}|"
-                f"{json.dumps(attrs, sort_keys=True)}|"
-                f"{json.dumps(params, sort_keys=True)}"
+            sig = (
+                f"{cls.__name__}|{json.dumps(attrs, sort_keys=True)}"
+                f"|{json.dumps(params, sort_keys=True)}"
             )
-            if sig_key in inventory_out:
-                inventory_out[sig_key]["count"] = (
-                    int(inventory_out[sig_key]["count"]) + 1  # type: ignore[arg-type]
-                )
+            if sig in inventory:
+                inventory[sig]["count"] = int(inventory[sig]["count"]) + 1  # type: ignore[arg-type]
                 continue
-
             src_file, lineno, uses_triton = _module_source_info(cls)
-            entry: dict[str, object] = {
-                "class_name": cls_name,
-                "module_qualname": f"{cls.__module__}.{cls_name}",
+            inventory[sig] = {
+                "class_name": cls.__name__,
+                "module_qualname": f"{cls.__module__}.{cls.__name__}",
                 "sample_path": name,
                 "count": 1,
-                "is_custom_op": is_custom_op,
-                "is_pluggable_layer": is_pluggable,
+                "is_custom_op": is_custom,
+                "is_pluggable_layer": is_plug,
                 "registered_name": getattr(cls, "name", ""),
                 "source_file": src_file,
                 "source_line": lineno,
@@ -319,43 +281,42 @@ def _run_trace(target_path: Path, *, discovery_dir: Path) -> dict[str, object]:
                 "attrs": attrs,
                 "params": params,
             }
-            inventory_out[sig_key] = entry
-            if is_custom_op or is_pluggable or "norm" in cls_name.lower():
-                shape_key = f"{cls_name}@{name}"
+            if is_custom or is_plug or "norm" in cls.__name__.lower():
+                skey = f"{cls.__name__}@{name}"
                 seen: set[str] = set()
-                shape_log[shape_key] = []
+                shape_log[skey] = []
 
-                def _make_hook(sk: str, seen_set: set[str]):
-                    def _pre_hook(_m: object, args: tuple[object, ...]) -> None:
-                        if len(seen_set) >= 24:
-                            return
-                        descs = [d for a in args if (d := _tensor_desc(a)) is not None]
-                        if not descs:
-                            return
-                        key = json.dumps(descs, sort_keys=True)
-                        if key not in seen_set:
-                            seen_set.add(key)
-                            shape_log[sk].append({"inputs": descs})
+                def _hook(
+                    _m: object, args: tuple[object, ...], _sk=skey, _sn=seen
+                ) -> None:
+                    if len(_sn) >= 24:
+                        return
+                    descs = [
+                        {
+                            "shape": list(a.shape),
+                            "dtype": str(a.dtype).replace("torch.", ""),
+                            "stride": list(a.stride()),
+                            "contiguous": bool(a.is_contiguous()),
+                        }
+                        for a in args
+                        if torch.is_tensor(a)
+                    ]
+                    if descs and (k := json.dumps(descs, sort_keys=True)) not in _sn:
+                        _sn.add(k)
+                        shape_log[_sk].append({"inputs": descs})
 
-                    return _pre_hook
-
-                hook_handles.append(
-                    sub.register_forward_pre_hook(_make_hook(shape_key, seen))
-                )
-        return {"num_unique_modules": len(inventory_out)}
+                handles.append(sub.register_forward_pre_hook(_hook))
 
     try:
         llm.apply_model(_inspect_and_hook)
-        prefill_prompts = list(mod.get_prefill_prompts())[:2]
-        decode_prompts = list(mod.get_decode_prompts())
+        pf_prompts = list(mod.get_prefill_prompts())[:2]
+        dec_prompts = list(mod.get_decode_prompts())
         trace_sp = SamplingParams(**dict(mod.get_sampling_params("trace")))
         pf_sp = SamplingParams(**dict(mod.get_sampling_params("prefill")))
 
-        # Warmup
-        _ = llm.generate(decode_prompts[:1], trace_sp, use_tqdm=False)
+        _ = llm.generate(dec_prompts[:1], trace_sp, use_tqdm=False)
         torch.cuda.synchronize()
 
-        prof_rows: list[dict[str, object]] = []
         with torch.profiler.profile(
             activities=[
                 torch.profiler.ProfilerActivity.CPU,
@@ -363,60 +324,56 @@ def _run_trace(target_path: Path, *, discovery_dir: Path) -> dict[str, object]:
             ],
             record_shapes=True,
         ) as prof:
-            _ = llm.generate(prefill_prompts, pf_sp, use_tqdm=False)
-            _ = llm.generate(decode_prompts, trace_sp, use_tqdm=False)
+            _ = llm.generate(pf_prompts, pf_sp, use_tqdm=False)
+            _ = llm.generate(dec_prompts, trace_sp, use_tqdm=False)
             torch.cuda.synchronize()
 
+        prof_rows: list[dict[str, object]] = []
         for evt in prof.key_averages(group_by_input_shape=True):
-            cuda_us = float(
+            c_us = float(
                 getattr(evt, "device_time_total", 0.0)
                 or getattr(evt, "cuda_time_total", 0.0)
                 or 0.0
             )
-            self_cuda_us = float(
+            sc_us = float(
                 getattr(evt, "self_device_time_total", 0.0)
                 or getattr(evt, "self_cuda_time_total", 0.0)
                 or 0.0
             )
-            if cuda_us <= 0.0 and self_cuda_us <= 0.0:
-                continue
-            prof_rows.append(
-                {
-                    "name": str(evt.key),
-                    "count": int(evt.count),
-                    "cuda_total_ms": round(cuda_us / 1000.0, 4),
-                    "self_cuda_ms": round(self_cuda_us / 1000.0, 4),
-                    "input_shapes": [list(s) for s in (evt.input_shapes or [])][:6],
-                }
-            )
+            if c_us > 0.0 or sc_us > 0.0:
+                prof_rows.append(
+                    {
+                        "name": str(evt.key),
+                        "count": int(evt.count),
+                        "cuda_total_ms": round(c_us / 1000.0, 4),
+                        "self_cuda_ms": round(sc_us / 1000.0, 4),
+                        "input_shapes": [list(s) for s in (evt.input_shapes or [])][:6],
+                    }
+                )
         prof_rows.sort(key=lambda r: float(r["self_cuda_ms"]), reverse=True)
-
         inv_list = sorted(
-            inventory_out.values(),
+            inventory.values(),
             key=lambda x: int(x["count"]),
             reverse=True,  # type: ignore[arg-type]
         )
-        (discovery_dir / "inventory.json").write_text(
-            json.dumps(inv_list, indent=2, ensure_ascii=False) + "\n",
-            encoding="utf-8",
-        )
-        (discovery_dir / "shapes.json").write_text(
-            json.dumps(shape_log, indent=2, ensure_ascii=False) + "\n",
-            encoding="utf-8",
-        )
-        (discovery_dir / "torch_prof.json").write_text(
-            json.dumps(prof_rows[:120], indent=2, ensure_ascii=False) + "\n",
-            encoding="utf-8",
-        )
+        for fname, payload in (
+            ("inventory.json", inv_list),
+            ("shapes.json", shape_log),
+            ("torch_prof.json", prof_rows[:120]),
+        ):
+            (discovery_dir / fname).write_text(
+                json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
         return {
             "ok": True,
             "error": "",
             "unique_modules": len(inv_list),
-            "shape_keys": len([k for k, v in shape_log.items() if v]),
+            "shape_keys": sum(1 for v in shape_log.values() if v),
             "torch_prof_ops": len(prof_rows),
         }
     finally:
-        for h in hook_handles:
+        for h in handles:
             h.remove()  # type: ignore[attr-defined]
         del llm
         gc.collect()
@@ -424,9 +381,30 @@ def _run_trace(target_path: Path, *, discovery_dir: Path) -> dict[str, object]:
             torch.cuda.empty_cache()
 
 
+def _run_preflight(task_path: Path) -> dict[str, object]:
+    """Verify BaselineModel matches Model across all shapes in target vLLM venv."""
+    task_mod = load_module(task_path, "_kh_preflight_task")
+    _seed_all(0)
+    init_inputs = list(task_mod.get_init_inputs())
+    ref_model = task_mod.Model(*init_inputs).to("cuda").eval()
+    built = _build_custom_baseline(task_mod, ref_model, init_inputs)
+    if built is None:
+        return {
+            "ok": False,
+            "error": "Task must define `build_baseline_model` or `BaselineModel`",
+        }
+    base_model, _ = built
+    failure, _, _ = _verify_correctness(
+        task_mod, ref_model, base_model, seeds=(0,), atol=None, rtol=None
+    )
+    if failure is not None:
+        return {"ok": False, "error": str(failure.get("error") or "Preflight mismatch")}
+    return {"ok": True, "error": ""}
+
+
 def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Isolated vLLM offline target worker.")
-    p.add_argument("--mode", choices=("e2e", "trace"), required=True)
+    p = argparse.ArgumentParser(description="Isolated target-venv vLLM worker.")
+    p.add_argument("--mode", choices=("e2e", "trace", "preflight"), required=True)
     p.add_argument("--target", type=Path, required=True)
     p.add_argument("--result-json", type=Path, required=True)
     p.add_argument("--prefill-repeats", type=int, default=3)
@@ -446,19 +424,20 @@ def main(argv: Sequence[str] | None = None) -> int:
                 decode_repeats=ns.decode_repeats,
                 nvtx_window=ns.nvtx_window,
             )
-        else:
+        elif ns.mode == "trace":
             if ns.discovery_dir is None:
                 raise ValueError("--discovery-dir is required for trace mode")
             payload = _run_trace(
                 ns.target.resolve(), discovery_dir=ns.discovery_dir.resolve()
             )
+        else:
+            payload = _run_preflight(ns.target.resolve())
     except Exception:
         payload = {"ok": False, "error": traceback.format_exc()}
 
     ns.result_json.parent.mkdir(parents=True, exist_ok=True)
     ns.result_json.write_text(
-        json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
-        encoding="utf-8",
+        json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
     )
     return 0 if payload.get("ok") else 1
 

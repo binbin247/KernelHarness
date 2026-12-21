@@ -69,7 +69,6 @@ class BaselineResult:
     error: str = ""
     compile_error: str = ""
     custom_error: str = ""
-    eager_per_shape_ms: dict[str, float] = field(default_factory=dict)
     custom_per_shape_ms: dict[str, float] = field(default_factory=dict)
 
     @property
@@ -300,7 +299,6 @@ def benchmark_baselines(
             error=str(data.get("error") or ""),
             compile_error=str(data.get("compile_error") or ""),
             custom_error=str(data.get("custom_error") or ""),
-            eager_per_shape_ms=_float_map(data.get("eager_per_shape_ms")),
             custom_per_shape_ms=_float_map(data.get("custom_per_shape_ms")),
         )
 

@@ -225,19 +225,24 @@ def parse_ncu_raw_csv(
     )
 
 
-def find_ncu_binary(explicit: str | None = None) -> str | None:
-    """Locate the Nsight Compute CLI binary."""
+def find_cuda_tool(name: str, explicit: str | None = None) -> str | None:
+    """Locate a CUDA CLI binary (e.g. `ncu`, `nsys`) on PATH or `/usr/local/cuda*`."""
     if explicit:
         return explicit if Path(explicit).is_file() else None
-    if found := shutil.which("ncu"):
+    if found := shutil.which(name):
         return found
+    for cand in (
+        Path(f"/usr/local/cuda/bin/{name}"),
+        *sorted(Path("/usr/local").glob(f"cuda*/bin/{name}"), reverse=True),
+    ):
+        if cand.is_file():
+            return str(cand)
+    return None
 
-    default_cuda = Path("/usr/local/cuda/bin/ncu")
-    if default_cuda.is_file():
-        return str(default_cuda)
 
-    versioned = sorted(Path("/usr/local").glob("cuda*/bin/ncu"), reverse=True)
-    return next((str(p) for p in versioned if p.is_file()), None)
+def find_ncu_binary(explicit: str | None = None) -> str | None:
+    """Locate the Nsight Compute CLI binary."""
+    return find_cuda_tool("ncu", explicit)
 
 
 def _run_ncu_command(

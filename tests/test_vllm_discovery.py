@@ -8,23 +8,21 @@ from pathlib import Path
 
 import pytest
 
-from KernelHarness.vllm_loop.discovery_plugin import (
-    DISCOVERY_PLUGIN_NAME,
-    write_discovery_plugin,
-)
-from KernelHarness.vllm_loop.profiler import (
-    DiscoveryReport,
-    categorize_kernel,
-    format_discovery_markdown,
-    is_triton_optimizable,
-    parse_nsys_sqlite,
-)
-from KernelHarness.vllm_loop.target import (
+from KernelHarness.vllm_loop.e2e import (
     E2EResult,
     PromptOutput,
     StageTiming,
     build_target_env,
     load_target_spec,
+)
+from KernelHarness.vllm_loop.profiler import (
+    DISCOVERY_PLUGIN_NAME,
+    DiscoveryReport,
+    categorize_kernel,
+    format_discovery_markdown,
+    is_triton_optimizable,
+    parse_nsys_sqlite,
+    write_discovery_plugin,
 )
 
 
