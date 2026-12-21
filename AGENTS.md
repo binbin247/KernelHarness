@@ -3,16 +3,14 @@
 ## Core Invariants
 
 - Preserve numerical correctness before optimizing performance.
-- Never weaken AST validation, correctness checks, or numerical
-  tolerances to improve benchmark results.
+- Never weaken AST validation, correctness checks, or numerical tolerances to improve benchmark results.
 - Keep GPU execution isolated in subprocesses.
 - Preserve process-group cleanup on timeout.
 - Keep Triton and TorchInductor caches isolated across evaluations.
 - Flush L2 cache before each timed measurement.
 - Keep warmup and cache flushing outside timed regions.
 - Use CUDA Events and median latency for benchmarking.
-- Accept candidates only when they pass correctness checks and
-  exceed the configured performance improvement threshold.
+- Accept candidates only when they pass correctness checks and exceed the configured performance improvement threshold.
 - Apply Roofline early stopping only to single-kernel profiles.
 - Keep device-specific knowledge centralized in gpu_specs.py.
 
